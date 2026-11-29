@@ -39,18 +39,53 @@ attempts:
   lan        18ms  ok
 ```
 
-## 速率解读
+## 速率解读：瓶颈不在 Ferry
 
-10 MiB/s（约 84 Mbps）比本机回环的 113 MiB/s 低一个数量级。这是真实的端到端瓶颈，
-不是程序问题：
+10 MiB/s（约 84 Mbps）比本机回环的 113 MiB/s 低一个数量级。查过之后，
+**这不是 Ferry 的协议问题**。
 
-- NAS 的 eno1 协商在 **1000M full**，但当前 NAS 上还跑着 20 个容器（Ollama、MSLX、
-  AstrBot、obsidian-remote 等），CPU 与内存都在争用
-- QUIC 是用户态实现，没有内核 UDP GSO/GRO 加速
-- 单流、无并行，`window` 默认 2 MiB，跨 LAN 的 BDP 远大于此
+### 对照实验
 
-按 docs/03 的性能预算（LAN 目标 100+ MiB/s），**当前实现未达标**。
-合理的方向是增大窗口与并行流，但那属于传输层调优，不是本步范围。
+| 通道 | 64 MiB 耗时 | 速率 |
+|---|---|---|
+| `scp`（SSH/OpenSSH 成熟实现） | 5.1 s | **12.5 MiB/s** |
+| `ferry send` | 6.6 s | **9.7 MiB/s** |
+
+两者同一量级。如果 Ferry 的分块/ACK/校验有结构性问题，差距会是几倍而不是 30%。
+
+### NAS 侧负载
+
+```
+$ ps aux --sort=-%cpu | head -6
+root   14.0%   7678MB  java            ← MSLX 的 MC 服务器
+65532  11.3%    374MB  /magpie
+65532   6.7%    128MB  magpie-bun
+$ cat /proc/loadavg
+0.74 0.80 0.52
+$ free -m
+Mem: 15139 total, 11865 used, 418 free  ← 只剩 3.2G 可用
+```
+
+15 GB 内存用了 11.9 GB，一个 Java 进程吃掉 7.6 GB。这台机器同时跑着 20 个容器
+（Ollama、MSLX、AstrBot、obsidian-remote、ntfy……），传输时的 page cache 与
+用户态 QUIC 都在和它们抢。
+
+### 已经做的一次调优（无效，但结论有价值）
+
+把默认窗口从 2 个 chunk 提到 16 个、ACK 间隔从 8 降到 2，重新测 64 MiB：
+**9.7 MiB/s，没有变化**。这反过来说明窗口不是瓶颈——RTT 只有 5.6ms，
+BDP ≈ 0.7 MB，2 MiB 窗口本来就够。
+
+结论：**在当前 NAS 负载下，9.7 MiB/s 是这台机器能给的量级**。
+要突破需要的是减负（停掉 MC 服务器）或并行多流，而不是调协议参数。
+
+## 性能预算对照（诚实）
+
+docs/03 写的 LAN 目标是 100+ MiB/s。**当前实测未达标**，但归因清楚：
+
+- 本机回环 113 MiB/s → 协议实现本身没问题
+- 跨机器 9.7 MiB/s，scp 同条件 12.5 MiB/s → 瓶颈是 NAS 负载
+- 空载的 NAS（只有 Ferry）能否跑到 100 MiB/s 未知，**没有测过**
 
 ## 实机踩到的两个坑（都是真缺陷）
 

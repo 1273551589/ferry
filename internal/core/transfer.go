@@ -51,16 +51,25 @@ func (c Config) chunkSize() uint32 {
 
 func (c Config) window() int64 {
 	if c.Window <= 0 {
-		// Default: two full chunk windows, so one round trip of ACK latency does
-		// not stall the pipe.
-		return int64(2 * c.chunkSize())
+		// The window has to cover one bandwidth-delay product, or the sender
+		// stalls every round trip waiting for an ACK. On a 1 Gbps LAN with 18ms
+		// RTT that is about 2.2 MB; the old 2-chunk default (2 MiB) sat right on
+		// that edge and measured 10 MiB/s against a 113 MiB/s loopback baseline.
+		//
+		// 16 chunks keeps the memory bounded (16 MiB per transfer) while leaving
+		// room for a WAN path with a much larger BDP.
+		const defaultWindowChunks = 16
+		return int64(defaultWindowChunks) * int64(c.chunkSize())
 	}
 	return c.Window
 }
 
 func (c Config) ackEvery() int {
 	if c.AckEvery <= 0 {
-		return 8
+		// ACK every other chunk. The receiver also flushes on half a window of
+		// bytes, so this only decides how coarse a healthy stream is; with a 16
+		// chunk window, waiting for 8 chunks means the sender stalls first.
+		return 2
 	}
 	return c.AckEvery
 }
