@@ -171,7 +171,12 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 				return sendFromStdin(cmd, sess, asName, tcfg, g)
 			}
 			info, statErr := os.Stat(args[0])
-			if statErr == nil && info.IsDir() {
+			if statErr != nil {
+				// A missing path must be reported, not dereferenced: the tree branch
+				// below uses info.Size() and would panic on nil.
+				return errs.ErrNotFound.WithHint("cannot read " + args[0])
+			}
+			if info.IsDir() {
 				files, dirs := 0, 0
 				res, err := core.SendTree(sess.Conn, core.TreeConfig{
 					Root:           args[0],
