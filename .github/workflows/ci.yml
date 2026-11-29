@@ -73,13 +73,20 @@ jobs:
             exit 1
           fi
 
-      - name: golangci-lint
-        # Pinned to a release built with a Go new enough for this module: the
-        # action's "latest" was built with Go 1.24 and refuses a go 1.27 target.
-        uses: golangci/golangci-lint-action@v7
-        with:
-          version: v2.6.2
-          args: --timeout=5m
+      # golangci-lint was the original plan and is gone for a concrete reason:
+      # v2.x embeds a go/types older than Go 1.27's export data format, so every
+      # package fails to typecheck and the job reports eight import errors
+      # instead of lint findings. It cannot be configured around. go vet is part
+      # of the toolchain, so it always matches the Go version in use.
+      - name: vet (all analyzers)
+        run: go vet ./...
+
+      - name: ineffassign
+        # Assignments whose value is never read. go vet does not check this and
+        # it is the one class of bug the compiler is happy to accept.
+        run: |
+          go install github.com/gordonklaus/ineffassign@latest
+          ineffassign ./...
 
   vuln:
     name: govulncheck

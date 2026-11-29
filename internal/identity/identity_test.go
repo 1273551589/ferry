@@ -11,9 +11,13 @@ import (
 	"time"
 
 	"github.com/zeebo/blake3"
+
+	"github.com/sleep/ferry/test/testskip"
 )
 
 func TestKeyRoundTripAndPermission(t *testing.T) {
+	// Asserts a 0600 mode, which Windows cannot express.
+	defer testskip.SkipIfNotUnixPermissionModel(t)
 	p := filepath.Join(t.TempDir(), "identity.key")
 	i, e := Generate()
 	if e != nil {
@@ -131,6 +135,9 @@ func lenMust(v []TrustedDevice, e error) int {
 	return len(v)
 }
 func TestLoadRejectsPermAndSymlink(t *testing.T) {
+	// The permission half of this test needs Unix modes; the symlink half needs
+	// symlink privilege Windows does not grant by default.
+	defer testskip.SkipIfNotUnixPermissionModel(t)
 	dir := t.TempDir()
 	p := filepath.Join(dir, "identity.key")
 	i, _ := Generate()

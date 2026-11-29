@@ -42,7 +42,17 @@ func fixture(t *testing.T, size int) (*Server, *httptest.Server, string) {
 	}
 	s := &Server{Registry: reg, Device: dev, Token: tok}
 	ts := httptest.NewServer(s.Handler())
+	// Close the server first, then release every session: t.TempDir's cleanup runs
+	// in LIFO order, so registering the release after ts.Close would run it first
+	// while a handler could still be writing.
 	t.Cleanup(ts.Close)
+	t.Cleanup(func() {
+		// A session left open keeps an AtomicWriter holding a .ferry-part handle,
+		// and Windows refuses to delete a directory containing an open file. The
+		// symptom is a TempDir RemoveAll error in whichever test happened to leave
+		// one behind, which points at the wrong file entirely.
+		reg.ReleaseAll()
+	})
 	return s, ts, tok.Value
 }
 

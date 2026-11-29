@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/sleep/ferry/internal/errs"
+	"github.com/sleep/ferry/test/testskip"
 )
 
 // The zero-padding branch is unreachable by hashing (a 256-bit digest falling
@@ -155,6 +156,8 @@ func TestLoadAtErrors(t *testing.T) {
 // saveAt must report every write failure and must never leave the temporary
 // file behind when it does.
 func TestSaveAtErrors(t *testing.T) {
+	// Relies on a 0500 directory rejecting writes, which Windows does not do.
+	defer testskip.SkipIfNotUnixPermissionModel(t)
 	if os.Geteuid() != 0 {
 		dir := t.TempDir()
 		locked := filepath.Join(dir, "locked")

@@ -7,12 +7,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
+
+	"github.com/sleep/ferry/test/testskip"
 )
 
 func TestKeyPerm(t *testing.T) { TestKeyRoundTripAndPermission(t) }
 func TestPublicLifecycle(t *testing.T) {
+	defer testskip.SkipIfNotUnixPermissionModel(t)
 	t.Setenv("HOME", t.TempDir())
 	p, e := KeyPath()
 	if e != nil {
@@ -62,6 +66,11 @@ func stringsContainsSecret(s string, key []byte) bool {
 	return bytes.Contains([]byte(s), key) || bytes.Contains([]byte(s), key[:32])
 }
 func TestMissingHome(t *testing.T) {
+	// KeyPath resolves the home directory from HOME on Unix and USERPROFILE on
+	// Windows, so clearing HOME proves nothing there.
+	if runtime.GOOS == "windows" {
+		t.Skip("HOME is not how Windows names the home directory")
+	}
 	t.Setenv("HOME", "")
 	if _, e := KeyPath(); e == nil {
 		t.Fatal("home")

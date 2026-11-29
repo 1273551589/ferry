@@ -33,7 +33,8 @@ func safeJoin(base, rel string, absPath func(string) (string, error), eval func(
 		return "", errs.ErrPathEscape.Wrap(err)
 	}
 	current := root
-	for _, part := range strings.Split(rel, "/") {
+	parts := strings.Split(rel, "/")
+	for i, part := range parts {
 		current = filepath.Join(current, part)
 		// Rule 9: lstat each component, including the final file. Reject ALL links
 		// (a conservative subset of the spec), including dangling and internal links.
@@ -46,6 +47,17 @@ func safeJoin(base, rel string, absPath func(string) (string, error), eval func(
 		}
 		if st.Mode()&os.ModeSymlink != 0 {
 			return "", errs.ErrPathEscape
+		}
+		// Rule 9b: every component but the last must be a directory.
+		//
+		// Without this, joining onto a regular file returned a usable-looking path
+		// and relied on the eventual open() to report ENOTDIR — which puts the
+		// containment guarantee at the mercy of whoever opens the file, and on
+		// Windows surfaces as a confusing "Access is denied" much later. The
+		// original test caught it only on Windows because that is where an open()
+		// under a file path fails differently.
+		if i < len(parts)-1 && !st.IsDir() {
+			return "", errs.ErrPathEscape.WithHint("a parent component is not a directory")
 		}
 	}
 	parent := filepath.Dir(current)

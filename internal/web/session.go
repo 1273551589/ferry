@@ -237,3 +237,17 @@ func (r *Registry) Sweep() {
 		}
 	}
 }
+
+// ReleaseAll abandons every session immediately, regardless of expiry.
+//
+// Shutdown needs this: Sweep only drops expired sessions, so a server that stops
+// while an upload is in flight leaves a .ferry-part behind and a test directory
+// that cannot be removed on Windows. It is also what the CLI does on Ctrl-C.
+func (r *Registry) ReleaseAll() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for k, s := range r.sessions {
+		s.Release()
+		delete(r.sessions, k)
+	}
+}
