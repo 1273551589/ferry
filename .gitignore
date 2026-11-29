@@ -21,3 +21,6 @@ CREDENTIALS.txt
 
 # Test fixtures generated at runtime
 /test/fixtures/tmp/
+
+# Editor snapshots — Alma's internal history, not part of the project
+.alma-snapshots/
