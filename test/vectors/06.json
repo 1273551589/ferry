@@ -1,0 +1,9 @@
+{
+  "Type": 6,
+  "Payload": {
+    "Accepted": true,
+    "VerifyOK": false,
+    "Reason": 2
+  },
+  "WireHex": "0600000003010002"
+}

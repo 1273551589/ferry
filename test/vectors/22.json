@@ -1,0 +1,9 @@
+{
+  "Type": 34,
+  "Payload": {
+    "Code": 1026,
+    "Msg": "连接超时",
+    "Retryable": true
+  },
+  "WireHex": "22000000110402000ce8bf9ee68ea5e8b685e697b601"
+}

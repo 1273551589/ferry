@@ -1,0 +1,28 @@
+{
+  "Type": 3,
+  "Payload": {
+    "DeviceID": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "PeerDeviceID": [
+      8,
+      7,
+      6,
+      5,
+      4,
+      3,
+      2,
+      1
+    ],
+    "Trusted": true,
+    "ResumeToken": "q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s="
+  },
+  "WireHex": "0300000035010203040506070808070605040302010100000020abababababababababababababababababababababababababababababababab"
+}
