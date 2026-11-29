@@ -80,6 +80,7 @@ through a relay when not — with resumable, end-to-end encrypted transfers.`,
 		newListenCmd(g),
 		newHistoryCmd(g),
 		newWebCmd(g),
+		newPathCmd(g),
 	)
 	return root
 }

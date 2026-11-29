@@ -35,7 +35,24 @@ const (
 	FeatureSymlink
 )
 
+// PathKind is how a connection was established. The String form is what the CLI
+// prints, so it names the user-visible concept rather than the wire value.
 type PathKind uint8
+
+// String renders a path the way `ferry path` shows it.
+func (k PathKind) String() string {
+	switch k {
+	case PathLAN:
+		return "lan_direct"
+	case PathWAN:
+		return "wan_direct"
+	case PathRelay:
+		return "relay"
+	case PathWeb:
+		return "web"
+	}
+	return "unknown"
+}
 
 const (
 	PathLAN PathKind = 1 + iota
