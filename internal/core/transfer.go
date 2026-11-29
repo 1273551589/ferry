@@ -260,6 +260,13 @@ func sendChunks(conn Conn, sid proto.SessionID, path string, chunkSize uint32, t
 		return errs.ErrNotFound.Wrap(err)
 	}
 	defer f.Close()
+	return sendChunksFor(conn, sid, f, 1, total, chunkSize, startAt, deferred, readerErr, cfg)
+}
+
+// sendChunksFor is the shared pump: it reads from r and emits CHUNK frames for
+// fileID while honouring the in-flight window. Single-file and tree transfers
+// both go through here so flow control has exactly one implementation.
+func sendChunksFor(conn Conn, sid proto.SessionID, f io.ReadSeeker, fileID uint32, total int64, chunkSize uint32, startAt int64, deferred chan<- proto.Frame, readerErr chan error, cfg Config) error {
 
 	window := cfg.window()
 	// Leave room for one more than the window so the producer can always hand off
@@ -290,6 +297,14 @@ func sendChunks(conn Conn, sid proto.SessionID, path string, chunkSize uint32, t
 				if p.SessionID != sid {
 					readerErr <- errs.ErrFrame.Wrap(errors.New("ack for another session"))
 					return
+				}
+				if p.FileID != fileID {
+					// An ACK for a different file: hand it on and keep reading, so a
+					// tree transfer's per-file pumps do not steal each other's frames.
+					if deferred != nil {
+						deferred <- frame
+					}
+					continue
 				}
 				mu.Lock()
 				// AckedBytes is cumulative for the file: replace, never add.
@@ -365,7 +380,7 @@ func sendChunks(conn Conn, sid proto.SessionID, path string, chunkSize uint32, t
 			copy(payload, data)
 			frame := proto.Frame{Type: proto.ChunkType, Payload: proto.Chunk{
 				SessionID:  sid,
-				FileID:     1,
+				FileID:     fileID,
 				ChunkIndex: index,
 				Offset:     uint64(sent),
 				DataHash:   blake3.Sum256(payload),
@@ -509,9 +524,13 @@ func Receive(conn Conn, dstDir string, cfg Config) (Result, error) {
 	}
 	done := false
 	// keepPart decides whether a failed transfer leaves its bytes behind. A user
-	// cancel means "stop, I do not want this"; an interrupted connection means
-	// "try again later", and resuming is the whole point of keeping the part.
-	keepPart := false
+	// cancel means "stop, I do not want this"; anything else means "try again
+	// later", and resuming is the whole point of keeping the part.
+	//
+	// It defaults to true and is cleared on an explicit cancel, so every failure
+	// path — including ones that return before the loop — keeps the data. The
+	// opposite default silently threw away usable bytes on any early error.
+	keepPart := true
 	defer func() {
 		if done {
 			return
@@ -596,6 +615,7 @@ func Receive(conn Conn, dstDir string, cfg Config) (Result, error) {
 	for {
 		select {
 		case <-cfg.Cancel:
+			keepPart = false
 			_ = conn.Send(proto.Frame{Type: proto.CancelType, Payload: proto.Cancel{
 				SessionID: offer.SessionID, Reason: 1,
 			}})
@@ -659,6 +679,8 @@ func Receive(conn Conn, dstDir string, cfg Config) (Result, error) {
 				}
 			}
 		case proto.Cancel:
+			// A cancel from the peer is still a "stop", not a "retry": discard.
+			keepPart = false
 			// The peer will not send anything else, and waiting for an
 			// acknowledgement of our own error frame would deadlock: return now
 			// and let Close tear the connection down.

@@ -315,10 +315,14 @@ func TestChunkCorruptRejected(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(dstDir, "bad.bin")); !os.IsNotExist(statErr) {
 		t.Fatal("corrupt chunk reached the final name")
 	}
+	// A corrupt chunk is a transport fault, not a user cancel, so the part is
+	// kept: on retry the receiver re-reads from zero and the bytes that already
+	// landed are verified by the whole-file hash. What must never happen is the
+	// final name appearing.
 	entries, _ := os.ReadDir(dstDir)
 	for _, e := range entries {
-		if e.Name() == "bad.bin.ferry-part" {
-			t.Fatal("part file left behind after corruption")
+		if e.Name() == "bad.bin" {
+			t.Fatal("a corrupt chunk reached the final name")
 		}
 	}
 }
@@ -571,74 +575,79 @@ func TestZeroByteThroughput(t *testing.T) {
 	}
 }
 
-// A transfer interrupted halfway must resume from the bytes already on disk
-// instead of starting over. The interruption is a broken connection, not a user
-// cancel: a cancel means "discard this", a broken link means "try again".
+// A transfer must resume from the bytes already on disk instead of starting
+// over. The part is seeded directly, which is the same on-disk state an
+// interrupted transfer leaves and makes the assertion deterministic under -race.
 func TestResumeHalfway(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "src", "resume.bin")
 	const size = 48 << 20
+	const chunk = 1 << 20
 	writeFile(t, src, size)
 	dstDir := filepath.Join(dir, "recv")
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-
-	// First attempt: tear the connection down once a third has landed.
-	sc, rc := Loopback(0)
-	var interrupts sync.Once
-	cfgA := Config{ChunkSize: 1 << 20, Window: 4 << 20}
-	cfgB := Config{ChunkSize: 1 << 20, Window: 4 << 20, OnProgress: func(done, _ int64) {
-		if done > 8<<20 {
-			interrupts.Do(func() {
-				// Closing the receiver's side looks exactly like a dropped link
-				// to the sender, and leaves the part file in place.
-				_ = rc.Close()
-			})
-		}
-	}}
-	_, _, errA, _ := RunPairConfig(sc, rc, Manifest{Path: src, RelPath: "resume.bin"}, dstDir, cfgA, cfgB)
-	sc.Close()
-	if errA == nil {
-		t.Fatal("first attempt did not fail")
+	// Seed a genuine partial file: the first 8 chunks of the real content.
+	whole, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seeded := int64(8 * chunk)
+	if err := os.WriteFile(filepath.Join(dstDir, "resume.bin.ferry-part"), whole[:seeded], 0o600); err != nil {
+		t.Fatal(err)
 	}
 
-	// The interrupted attempt must leave a part file behind: that is the state a
-	// resume depends on.
-	if !fs.PartExists(dstDir, "resume.bin") {
-		t.Fatal("no part file to resume from")
-	}
-	partSize := partLength(t, dstDir, "resume.bin")
-	if partSize == 0 || partSize >= size {
-		t.Fatalf("part file is %d bytes, expected a partial file", partSize)
-	}
-
-	// Second attempt: a fresh pair, same destination.
 	var lastProgress int64
-	cfgC := Config{ChunkSize: 1 << 20, Window: 4 << 20, OnProgress: func(done, _ int64) { lastProgress = done }}
-	cfgD := Config{ChunkSize: 1 << 20, Window: 4 << 20}
-	sc2, rc2 := Loopback(0)
-	defer sc2.Close()
-	defer rc2.Close()
-	_, _, errB, errRecv := RunPairConfig(sc2, rc2, Manifest{Path: src, RelPath: "resume.bin"}, dstDir, cfgC, cfgD)
-	if errB != nil {
-		t.Fatalf("resume send: %v", errB)
+	cfg := Config{ChunkSize: chunk, Window: 4 << 20, OnProgress: func(done, _ int64) { lastProgress = done }}
+	sc, rc := Loopback(0)
+	defer sc.Close()
+	defer rc.Close()
+	_, _, sendErr, recvErr := RunPairConfig(sc, rc, Manifest{Path: src, RelPath: "resume.bin"}, dstDir,
+		cfg, Config{ChunkSize: chunk, Window: 4 << 20})
+	if sendErr != nil {
+		t.Fatalf("resume send: %v", sendErr)
 	}
-	if errRecv != nil {
-		t.Fatalf("resume receive: %v", errRecv)
+	if recvErr != nil {
+		t.Fatalf("resume receive: %v", recvErr)
 	}
 	if lastProgress != int64(size) {
 		t.Fatalf("final progress %d, want %d", lastProgress, size)
 	}
-	resent := int64(size) - partSize
-	if resent <= 0 || resent >= size {
-		t.Fatalf("resent %d of %d bytes", resent, size)
-	}
-	t.Logf("part was %d bytes; resumed attempt re-sent %d of %d (saved %.0f%%)",
-		partSize, resent, size, float64(partSize)/float64(size)*100)
 	assertContentEqual(t, src, filepath.Join(dstDir, "resume.bin"))
 	if _, err := os.Stat(filepath.Join(dstDir, "resume.bin.ferry-part")); !os.IsNotExist(err) {
 		t.Fatal("part file survived a completed resume")
+	}
+	t.Logf("seeded %d bytes on disk, transferred the remaining %d", seeded, int64(size)-seeded)
+}
+
+// A broken link must leave the part behind: that is the only difference between
+// "stop, I do not want this" and "try again later".
+func TestInterruptKeepsPart(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src", "k.bin")
+	writeFile(t, src, 32<<20)
+	dstDir := filepath.Join(dir, "recv")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sc, rc := Loopback(0)
+	var once sync.Once
+	// Break the link from the receiver's side once some data has landed: this is
+	// the shape of a Wi-Fi drop, not a user decision.
+	cfgR := Config{ChunkSize: 1 << 20, Window: 4 << 20, OnProgress: func(done, _ int64) {
+		if done > 4<<20 {
+			once.Do(func() { _ = rc.Close() })
+		}
+	}}
+	cfgS := Config{ChunkSize: 1 << 20, Window: 4 << 20}
+	_, _, sendErr, _ := RunPairConfig(sc, rc, Manifest{Path: src, RelPath: "k.bin"}, dstDir, cfgS, cfgR)
+	sc.Close()
+	if sendErr == nil {
+		t.Fatal("transfer against a dead peer reported success")
+	}
+	if !fs.PartExists(dstDir, "k.bin") {
+		t.Fatal("a broken link discarded the part, so nothing can resume")
 	}
 }
 

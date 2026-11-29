@@ -110,9 +110,11 @@ func localDevice(cfg config.Config, trust *trustedStore) (transport.Config, *ide
 
 func newSendCmd(g *globalFlags) *cobra.Command {
 	var (
-		to      string
-		asName  string
-		trustFP string
+		to             string
+		asName         string
+		trustFP        string
+		conflictPolicy string
+		followLinks    bool
 	)
 	cmd := &cobra.Command{
 		Use:   "send <file>",
@@ -152,6 +154,43 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 				return err
 			}
 			defer sess.CloseNow()
+			// A directory goes through the tree sender; a file keeps the single-file
+			// path, which has resume support.
+			info, statErr := os.Stat(args[0])
+			if statErr == nil && info.IsDir() {
+				files, dirs := 0, 0
+				res, err := core.SendTree(sess.Conn, core.TreeConfig{
+					Root:           args[0],
+					Conflict:       core.Conflict(conflictPolicy),
+					FollowSymlinks: followLinks,
+					Config:         core.Config{Cancel: cancel},
+					OnSkip: func(path, reason string) {
+						fmt.Fprintf(cmd.ErrOrStderr(), "skipping %s: %s\n", path, reason)
+					},
+					OnFile: func(rel string, size int64, done bool) {
+						if g.json {
+							return
+						}
+						if !done {
+							files++
+							fmt.Fprintf(cmd.ErrOrStderr(), "[%d] %s (%d bytes)\n", files, rel, size)
+						}
+					},
+				})
+				_ = dirs
+				if err != nil {
+					return err
+				}
+				if g.json {
+					return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{
+						"files": res.Files, "dirs": res.Dirs, "bytes": res.Bytes,
+						"duration": res.Duration.String(),
+					})
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "sent %d files + %d dirs, %d bytes in %v\n",
+					res.Files, res.Dirs, res.Bytes, res.Duration.Round(time.Millisecond))
+				return nil
+			}
 			rel := asName
 			if rel == "" {
 				rel = filepath.Base(args[0])
@@ -186,6 +225,8 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 	cmd.Flags().StringVar(&to, "to", "", "peer address, host:port (required)")
 	cmd.Flags().StringVar(&asName, "as", "", "name to use at the receiver (default: base name)")
 	cmd.Flags().StringVar(&trustFP, "peer-key", "", "peer's Ed25519 public key, hex (required)")
+	cmd.Flags().StringVar(&conflictPolicy, "conflict", "rename", "existing file policy: rename|overwrite|skip|fail")
+	cmd.Flags().BoolVar(&followLinks, "follow-symlinks", false, "walk through symlinks when sending a directory")
 	_ = cmd.MarkFlagRequired("to")
 	_ = cmd.MarkFlagRequired("peer-key")
 	return cmd
@@ -193,11 +234,12 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 
 func newRecvCmd(g *globalFlags) *cobra.Command {
 	var (
-		listen   string
-		into     string
-		once     string
-		peerKey  string
-		cleanAge time.Duration
+		listen         string
+		into           string
+		once           string
+		peerKey        string
+		cleanAge       time.Duration
+		conflictPolicy string
 	)
 	cmd := &cobra.Command{
 		Use:   "recv",
@@ -243,17 +285,30 @@ func newRecvCmd(g *globalFlags) *cobra.Command {
 				return err
 			}
 			defer sess.CloseNow()
-			res, err := core.Receive(sess.Conn, dest, core.Config{})
+			// The offer arrives first, so the shape of the transfer is known before
+			// choosing a receiver: one item means the single-file path, which
+			// supports resume; anything else is a tree.
+			res, isTree, err := receiveAny(sess.Conn, dest, core.Conflict(conflictPolicy))
 			if err != nil {
+				// Give the terminal frame a moment to reach the peer before the
+				// deferred Close tears the connection down. Without it the sender
+				// sees a TLS-less application close instead of our reason.
+				time.Sleep(80 * time.Millisecond)
 				return err
 			}
 			if g.json {
 				return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{
-					"bytes": res.Bytes, "duration": res.Duration.String(), "dir": dest,
+					"bytes": res.Bytes, "files": res.Files, "dirs": res.Dirs,
+					"duration": res.Duration.String(), "dir": dest,
 				})
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "received %d bytes from %s in %v (%.1f MiB/s)\n",
-				res.Bytes, sess.PeerName, res.Duration.Round(time.Millisecond), res.Throughput/(1<<20))
+			if isTree && res.Dirs+res.Files != 1 {
+				fmt.Fprintf(cmd.OutOrStdout(), "received %d files + %d dirs, %d bytes from %s in %v\n",
+					res.Files, res.Dirs, res.Bytes, sess.PeerName, res.Duration.Round(time.Millisecond))
+			} else {
+				fmt.Fprintf(cmd.OutOrStdout(), "received %d bytes from %s in %v\n",
+					res.Bytes, sess.PeerName, res.Duration.Round(time.Millisecond))
+			}
 			return nil
 		},
 	}
@@ -263,6 +318,7 @@ func newRecvCmd(g *globalFlags) *cobra.Command {
 	cmd.Flags().StringVar(&once, "once", "", "deprecated, receive always exits after one file")
 	cmd.Flags().StringVar(&peerKey, "peer-key", "", "restrict to one peer public key, hex (default: any trusted device)")
 	cmd.Flags().DurationVar(&cleanAge, "cleanup-age", 24*time.Hour, "delete .ferry-part files older than this")
+	cmd.Flags().StringVar(&conflictPolicy, "conflict", "rename", "existing file policy: rename|overwrite|skip|fail")
 	return cmd
 }
 
@@ -418,4 +474,22 @@ func newTrustCmd(g *globalFlags) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&name, "as", "", "display name for this device")
 	return cmd
+}
+
+// receiveAny accepts either a single file or a directory tree, deciding from the
+// offer itself. Keeping one entry point means the CLI does not need a mode flag
+// that could disagree with what the sender actually sent.
+func receiveAny(conn core.Conn, dest string, conflict core.Conflict) (core.TreeResult, bool, error) {
+	// The two receivers differ only in how they interpret the manifest, and both
+	// read it themselves. Rather than peek and replay, the tree receiver is
+	// taught to handle a one-file manifest, which is exactly what a single-file
+	// send produces.
+	res, err := core.ReceiveTree(conn, dest, core.TreeConfig{
+		Conflict: conflict,
+		Config:   core.Config{},
+	})
+	if err != nil {
+		return res, false, err
+	}
+	return res, true, nil
 }
