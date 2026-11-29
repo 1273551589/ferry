@@ -72,6 +72,10 @@ through a relay when not — with resumable, end-to-end encrypted transfers.`,
 	root.AddCommand(
 		newVersionCmd(g),
 		newConfigCmd(g),
+		newSendCmd(g),
+		newRecvCmd(g),
+		newWhoamiCmd(g),
+		newTrustCmd(g),
 	)
 	return root
 }

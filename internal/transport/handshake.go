@@ -26,6 +26,18 @@ type Session struct {
 	Conn Codec
 	// Path records how the connection was established.
 	Path proto.PathKind
+	// Close tears down the underlying connection. Without it a finished session
+	// can only be detected by the peer's idle timeout, which turns an immediate
+	// rejection into a 30-second wait.
+	Close func() error
+}
+
+// CloseNow releases the session if a Close hook was provided.
+func (s Session) CloseNow() error {
+	if s.Close == nil {
+		return nil
+	}
+	return s.Close()
 }
 
 // negotiateChunkSize implements docs/02 0x02: the final value is the minimum of

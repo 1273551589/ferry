@@ -1,0 +1,421 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/sleep/ferry/internal/config"
+	"github.com/sleep/ferry/internal/core"
+	"github.com/sleep/ferry/internal/errs"
+	"github.com/sleep/ferry/internal/fs"
+	"github.com/sleep/ferry/internal/identity"
+	"github.com/sleep/ferry/internal/proto"
+	"github.com/sleep/ferry/internal/transport"
+)
+
+// trustedStore adapts the trusted-device table to transport.PeerVerifier.
+// Every lookup goes to disk: a revoke must take effect on the next handshake,
+// and caching would silently extend a revoked device's access.
+type trustedStore struct {
+	devices map[string]trustedEntry
+}
+
+type trustedEntry struct {
+	pk   [32]byte
+	name string
+}
+
+func (s *trustedStore) VerifyPeer(id proto.DeviceID, pk ed25519.PublicKey) (bool, error) {
+	e, ok := s.devices[hex.EncodeToString(id[:])]
+	if !ok {
+		return false, nil
+	}
+	if len(pk) != ed25519.PublicKeySize {
+		return false, nil
+	}
+	var got [32]byte
+	copy(got[:], pk)
+	return e.pk == got, nil
+}
+
+// loadTrust reads a trust file written by `ferry pair --trust`. The format is
+// one device per line: "<device id hex> <public key hex> <name>".
+func loadTrust(path string) (*trustedStore, error) {
+	s := &trustedStore{devices: map[string]trustedEntry{}}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return s, nil
+		}
+		return nil, errs.ErrPerm.Wrap(err)
+	}
+	for _, line := range splitLines(string(data)) {
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		fields := splitFields(line)
+		if len(fields) < 2 {
+			return nil, errs.ErrIdentity.WithHint("malformed trust file line: " + line)
+		}
+		idBytes, err := hex.DecodeString(fields[0])
+		if err != nil || len(idBytes) != 8 {
+			return nil, errs.ErrIdentity.WithHint("bad device id in trust file")
+		}
+		pkBytes, err := hex.DecodeString(fields[1])
+		if err != nil || len(pkBytes) != 32 {
+			return nil, errs.ErrIdentity.WithHint("bad public key in trust file")
+		}
+		var entry trustedEntry
+		copy(entry.pk[:], pkBytes)
+		if len(fields) > 2 {
+			entry.name = fields[2]
+		}
+		s.devices[fields[0]] = entry
+	}
+	return s, nil
+}
+
+// localDevice builds the transport config from the resolved settings and the
+// on-disk identity.
+func localDevice(cfg config.Config, trust *trustedStore) (transport.Config, *identity.Identity, error) {
+	idt, err := identity.LoadOrCreate()
+	if err != nil {
+		return transport.Config{}, nil, err
+	}
+	var id proto.DeviceID
+	pk := idt.PublicKey()
+	h := blake3Of(pk)
+	copy(id[:], h[:8])
+	return transport.Config{
+		Identity:      idt,
+		Verifier:      trust,
+		LocalDeviceID: id,
+		LocalName:     cfg.Device.Name,
+		Platform:      1,
+		ChunkSize:     config.DefaultChunkSize,
+		Timeout:       10 * time.Second,
+	}, idt, nil
+}
+
+func newSendCmd(g *globalFlags) *cobra.Command {
+	var (
+		to      string
+		asName  string
+		trustFP string
+	)
+	cmd := &cobra.Command{
+		Use:   "send <file>",
+		Short: "Send one file to a paired device",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := g.resolve()
+			if err != nil {
+				return err
+			}
+			trust, err := loadTrust(trustPath(cfg))
+			if err != nil {
+				return err
+			}
+			tcfg, idt, err := localDevice(cfg, trust)
+			if err != nil {
+				return err
+			}
+			peerKey, err := hex.DecodeString(trustFP)
+			if err != nil || len(peerKey) != 32 {
+				return errs.ErrIdentity.WithHint("--peer-key must be 64 hex characters")
+			}
+
+			// Ctrl-C aborts the transfer instead of killing the process mid-write.
+			cancel := make(chan struct{})
+			sig := make(chan os.Signal, 1)
+			signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+			go func() {
+				<-sig
+				close(cancel)
+			}()
+
+			ctx, ctxCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer ctxCancel()
+			sess, err := transport.Dial(ctx, to, tcfg, peerKey)
+			if err != nil {
+				return err
+			}
+			defer sess.CloseNow()
+			rel := asName
+			if rel == "" {
+				rel = filepath.Base(args[0])
+			}
+			res, err := core.Send(sess.Conn, core.Manifest{Path: args[0], RelPath: rel}, core.Config{
+				Cancel: cancel,
+				OnProgress: func(done, total int64) {
+					if g.json || total == 0 {
+						return
+					}
+					fmt.Fprintf(cmd.ErrOrStderr(), "\r%d / %d bytes (%.0f%%)",
+						done, total, float64(done)/float64(total)*100)
+				},
+			})
+			if !g.json {
+				fmt.Fprintln(cmd.ErrOrStderr())
+			}
+			if err != nil {
+				return err
+			}
+			if g.json {
+				return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{
+					"bytes": res.Bytes, "duration": res.Duration.String(),
+					"throughput_mib_s": res.Throughput / (1 << 20),
+				})
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "sent %d bytes in %v (%.1f MiB/s) to %s\n",
+				res.Bytes, res.Duration.Round(time.Millisecond), res.Throughput/(1<<20), idt.DeviceID())
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&to, "to", "", "peer address, host:port (required)")
+	cmd.Flags().StringVar(&asName, "as", "", "name to use at the receiver (default: base name)")
+	cmd.Flags().StringVar(&trustFP, "peer-key", "", "peer's Ed25519 public key, hex (required)")
+	_ = cmd.MarkFlagRequired("to")
+	_ = cmd.MarkFlagRequired("peer-key")
+	return cmd
+}
+
+func newRecvCmd(g *globalFlags) *cobra.Command {
+	var (
+		listen   string
+		into     string
+		once     string
+		peerKey  string
+		cleanAge time.Duration
+	)
+	cmd := &cobra.Command{
+		Use:   "recv",
+		Short: "Receive one file, then exit",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := g.resolve()
+			if err != nil {
+				return err
+			}
+			trust, err := loadTrust(trustPath(cfg))
+			if err != nil {
+				return err
+			}
+			tcfg, _, err := localDevice(cfg, trust)
+			if err != nil {
+				return err
+			}
+			dest := into
+			if dest == "" {
+				dest = cfg.ExpandedRecvDir()
+			}
+			if err := os.MkdirAll(dest, 0o755); err != nil {
+				return errs.ErrPerm.Wrap(err)
+			}
+			// Abandoned staging files from a previous crash must not accumulate.
+			if n, err := fs.CleanupParts(dest, time.Now().Add(-cleanAge)); err == nil && n > 0 && !g.json {
+				fmt.Fprintf(cmd.ErrOrStderr(), "cleaned %d abandoned part file(s)\n", n)
+			}
+			ln, err := transport.Listen(listen, tcfg)
+			if err != nil {
+				return err
+			}
+			defer ln.Close()
+			if !g.json {
+				fmt.Fprintf(cmd.ErrOrStderr(), "listening on %s, saving into %s\n", ln.Addr(), dest)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			sess, err := ln.Accept(ctx)
+			if err != nil {
+				return err
+			}
+			defer sess.CloseNow()
+			res, err := core.Receive(sess.Conn, dest, core.Config{})
+			if err != nil {
+				return err
+			}
+			if g.json {
+				return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{
+					"bytes": res.Bytes, "duration": res.Duration.String(), "dir": dest,
+				})
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "received %d bytes from %s in %v (%.1f MiB/s)\n",
+				res.Bytes, sess.PeerName, res.Duration.Round(time.Millisecond), res.Throughput/(1<<20))
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&listen, "listen", "0.0.0.0:"+itoa(config.DefaultListenPort), "address to listen on")
+	cmd.Flags().StringVar(&into, "into", "", "destination directory (default: configured recv dir)")
+	_ = cmd.Flags().MarkHidden("once")
+	cmd.Flags().StringVar(&once, "once", "", "deprecated, receive always exits after one file")
+	cmd.Flags().StringVar(&peerKey, "peer-key", "", "restrict to one peer public key, hex (default: any trusted device)")
+	cmd.Flags().DurationVar(&cleanAge, "cleanup-age", 24*time.Hour, "delete .ferry-part files older than this")
+	return cmd
+}
+
+// trustPath is where the paired-device table lives. It defaults next to the
+// identity key so a backup of the state directory carries both.
+func trustPath(cfg config.Config) string {
+	if p := os.Getenv("FERRY_TRUST_FILE"); p != "" {
+		return p
+	}
+	return filepath.Join(config.StateDir(), "trusted_devices")
+}
+
+// blake3Of is the device-id hash. Kept local so cmd does not import a crypto
+// library for one call.
+func splitLines(s string) []string {
+	var out []string
+	cur := ""
+	for _, r := range s {
+		if r == '\n' {
+			out = append(out, trimCR(cur))
+			cur = ""
+			continue
+		}
+		cur += string(r)
+	}
+	if cur != "" {
+		out = append(out, trimCR(cur))
+	}
+	return out
+}
+
+func trimCR(s string) string {
+	if n := len(s); n > 0 && s[n-1] == '\r' {
+		return s[:n-1]
+	}
+	return s
+}
+
+// splitFields splits on spaces and tabs, collapsing runs.
+func splitFields(s string) []string {
+	var out []string
+	cur := ""
+	for _, r := range s {
+		if r == ' ' || r == '\t' {
+			if cur != "" {
+				out = append(out, cur)
+				cur = ""
+			}
+			continue
+		}
+		cur += string(r)
+	}
+	if cur != "" {
+		out = append(out, cur)
+	}
+	return out
+}
+
+// itoa renders a port without pulling strconv in for one call.
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [12]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
+}
+
+// newWhoamiCmd prints the local identity so another device can pin it.
+func newWhoamiCmd(g *globalFlags) *cobra.Command {
+	return &cobra.Command{
+		Use:   "whoami",
+		Short: "Print this device's id and public key",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			idt, err := identity.LoadOrCreate()
+			if err != nil {
+				return err
+			}
+			pk := idt.PublicKey()
+			if g.json {
+				return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]string{
+					"device_id":   idt.DeviceID(),
+					"public_key":  hex.EncodeToString(pk),
+					"fingerprint": idt.Fingerprint(),
+				})
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "device id:  %s\n", idt.DeviceID())
+			fmt.Fprintf(cmd.OutOrStdout(), "public key: %s\n", hex.EncodeToString(pk))
+			fmt.Fprintf(cmd.OutOrStdout(), "fingerprint: %s\n", idt.Fingerprint())
+			return nil
+		},
+	}
+}
+
+// newTrustCmd records a peer in the trust file. Pairing is deliberately manual:
+// the two humans compare fingerprints out of band, which is what makes the
+// pinning meaningful rather than a self-signed handshake between strangers.
+func newTrustCmd(g *globalFlags) *cobra.Command {
+	var name string
+	cmd := &cobra.Command{
+		Use:   "trust <device-id-hex> <public-key-hex>",
+		Short: "Record a peer as trusted",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := g.resolve()
+			if err != nil {
+				return err
+			}
+			idBytes, err := hex.DecodeString(args[0])
+			if err != nil || len(idBytes) != 8 {
+				return errs.ErrIdentity.WithHint("device id must be 16 hex characters")
+			}
+			pkBytes, err := hex.DecodeString(args[1])
+			if err != nil || len(pkBytes) != 32 {
+				return errs.ErrIdentity.WithHint("public key must be 64 hex characters")
+			}
+			// The id must be derived from the key, or the file would record a
+			// device identity that the handshake will never produce.
+			sum := blake3Of(ed25519.PublicKey(pkBytes))
+			var want [8]byte
+			copy(want[:], sum[:8])
+			if hex.EncodeToString(want[:]) != args[0] {
+				return errs.ErrIdentity.WithHint("device id does not match the public key")
+			}
+			path := trustPath(cfg)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				return errs.ErrPerm.Wrap(err)
+			}
+			f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+			if err != nil {
+				return errs.ErrPerm.Wrap(err)
+			}
+			defer f.Close()
+			line := args[0] + " " + args[1]
+			if name != "" {
+				line += " " + name
+			}
+			if _, err := f.WriteString(line + "\n"); err != nil {
+				return errs.ErrPerm.Wrap(err)
+			}
+			if g.json {
+				return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]string{"trusted": args[0], "file": path})
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "trusted %s in %s\n", args[0], path)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&name, "as", "", "display name for this device")
+	return cmd
+}

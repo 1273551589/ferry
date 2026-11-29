@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -135,6 +137,13 @@ func Send(conn Conn, m Manifest, cfg Config) (Result, error) {
 	rel := m.RelPath
 	if rel == "" {
 		rel = filepath.Base(m.Path)
+	}
+	// Check the destination name locally so the user gets a clear error instead
+	// of a remote refusal. This checks the rel path itself and does not touch the
+	// filesystem, so it works regardless of where the receiver writes.
+	if err := checkRelPath(rel); err != nil {
+		return Result{}, errs.ErrPathEscape.WithHint(fmt.Sprintf(
+			"destination name %q is not a safe relative path", rel))
 	}
 	offer := proto.Offer{
 		SessionID:  sid,
@@ -592,6 +601,11 @@ func Receive(conn Conn, dstDir string, cfg Config) (Result, error) {
 			}}); err != nil {
 				return Result{}, err
 			}
+			// DONE has been handed to the transport. Give the peer a moment to
+			// read it before the caller closes the connection, or a fast close
+			// races the last frame and the sender reports a broken pipe after a
+			// transfer that actually succeeded.
+			time.Sleep(doneGrace)
 			elapsed := time.Since(start)
 			r := Result{Files: 1, Bytes: received, Duration: elapsed}
 			if s := elapsed.Seconds(); s > 0 {
@@ -623,3 +637,38 @@ func RunPairConfig(sender, receiver Conn, m Manifest, dstDir string, sendCfg, re
 	wg.Wait()
 	return
 }
+
+// checkRelPath applies the same segment rules fs.SafeJoin enforces, without a
+// base directory. It exists so a sender can refuse a name it knows will be
+// rejected, and say why, instead of learning it from a closed connection.
+func checkRelPath(rel string) error {
+	if rel == "" || len(rel) > 65535 {
+		return errs.ErrPathEscape
+	}
+	norm := strings.ReplaceAll(rel, "\\", "/")
+	if strings.HasPrefix(path.Clean(norm), "/") {
+		return errs.ErrPathEscape
+	}
+	for _, part := range strings.Split(norm, "/") {
+		if part == "" || part == "." || part == ".." {
+			return errs.ErrPathEscape
+		}
+		if len(part) > 255 {
+			return errs.ErrPathEscape
+		}
+		if strings.ContainsAny(part, ":\x00") {
+			return errs.ErrPathEscape
+		}
+		for _, r := range part {
+			if r < 0x20 || r == 0x7f {
+				return errs.ErrPathEscape
+			}
+		}
+	}
+	return nil
+}
+
+// doneGrace is how long a receiver waits after sending DONE before its caller
+// may close the connection. It is a fixed small delay, not a timeout: the frame
+// is already written, this only keeps the socket alive while the peer reads it.
+const doneGrace = 20 * time.Millisecond

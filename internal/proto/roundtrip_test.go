@@ -421,8 +421,12 @@ func TestOfferFragments(t *testing.T) {
 	requireFrameError(t, err)
 }
 
+// TestWirePaths covers only structurally invalid names. Containment (absolute
+// paths, "..") is deliberately NOT enforced here: the receiver decides it with
+// fs.SafeJoin against its own root, and duplicating the check would turn a
+// clear rejection into an opaque E_FRAME on the sender.
 func TestWirePaths(t *testing.T) {
-	for _, name := range []string{"", ".", "./", "/root", "../a", "a/../b", "a\x00b", "a\nb"} {
+	for _, name := range []string{"", ".", "./", "a\x00b", "a\nb"} {
 		w := new(Writer)
 		// Build invalid compact item independently of the encoder validator.
 		w.WriteRaw(make([]byte, 56))
@@ -435,6 +439,21 @@ func TestWirePaths(t *testing.T) {
 		requireFrameError(t, f.UnmarshalBinary(packet(OfferType, p.Bytes())))
 		_, err := (Frame{OfferType, Offer{Items: []FileItem{{RelPath: name}}}}).MarshalBinary()
 		requireFrameError(t, err)
+	}
+}
+
+// A traversal path must survive the wire layer so the receiver can refuse it
+// with a reason. The safety property lives in fs.SafeJoin, not in the codec.
+func TestWireAllowsTraversalForReceiverToJudge(t *testing.T) {
+	for _, name := range []string{"../a", "a/../b", "/root/evil", "....//x"} {
+		b, err := (Frame{OfferType, Offer{TotalFiles: 1, Items: []FileItem{{RelPath: name}}}}).MarshalBinary()
+		if err != nil {
+			t.Fatalf("%q must be encodable: %v", name, err)
+		}
+		var f Frame
+		if err := f.UnmarshalBinary(b); err != nil {
+			t.Fatalf("%q must be decodable: %v", name, err)
+		}
 	}
 }
 

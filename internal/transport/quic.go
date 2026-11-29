@@ -136,6 +136,7 @@ func (l *Listener) Accept(ctx context.Context) (Session, error) {
 		_ = conn.CloseWithError(0x03, "handshake failed")
 		return Session{}, err
 	}
+	sess.Close = func() error { return conn.CloseWithError(0, "") }
 	if l.cfg.OnHandshake != nil {
 		l.cfg.OnHandshake(sess.Peer)
 	}
@@ -203,6 +204,7 @@ func Dial(ctx context.Context, addr string, cfg Config, peer ed25519.PublicKey) 
 		_ = conn.CloseWithError(0x03, "handshake failed")
 		return Session{}, err
 	}
+	sess.Close = func() error { return conn.CloseWithError(0, "") }
 	if cfg.OnHandshake != nil {
 		cfg.OnHandshake(sess.Peer)
 	}

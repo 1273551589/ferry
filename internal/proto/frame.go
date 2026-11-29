@@ -46,14 +46,17 @@ func readBitmap(r *Reader) (p Bitmap) {
 
 // validWirePath checks the platform-independent §13 syntax only. Native
 // filesystem containment and symlink checks still belong to internal/fs.
+// validWirePath rejects only what cannot be a path at all: empty, control
+// characters, and a form that normalises away. Containment is NOT decided here.
+//
+// Traversal is the receiver's decision, made by fs.SafeJoin against its own
+// root. Encoding it here too would make the sender enforce the receiver's
+// policy, and would turn "your path was refused" into an opaque E_FRAME before
+// the receiver ever saw the offer. A peer is free to send "..", and the
+// receiver is free to refuse it.
 func validWirePath(s string) bool {
-	if s == "" || strings.HasPrefix(s, "/") || path.Clean(s) == "." {
+	if s == "" || path.Clean(s) == "." {
 		return false
-	}
-	for _, part := range strings.Split(s, "/") {
-		if part == ".." {
-			return false
-		}
 	}
 	return strings.IndexFunc(s, unicode.IsControl) < 0
 }
