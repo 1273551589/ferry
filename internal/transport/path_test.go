@@ -348,7 +348,11 @@ func TestHolePunchLoopback(t *testing.T) {
 	if res.PeerAddr == nil {
 		t.Fatal("no peer address")
 	}
-	if res.RTT <= 0 || res.RTT > time.Second {
+	// Zero is a real measurement, not a missing one: loopback answers inside the
+	// clock's granularity, and on Windows that granularity is about 15 ms, so
+	// time.Since legitimately returns 0. The upper bound is what rules out a
+	// broken timer; the lower bound only ever fired on platforms with a coarse clock.
+	if res.RTT < 0 || res.RTT > time.Second {
 		t.Fatalf("implausible RTT %v", res.RTT)
 	}
 	t.Logf("punched in %v via %v", res.RTT, res.PeerAddr)
