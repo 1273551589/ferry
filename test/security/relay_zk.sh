@@ -12,7 +12,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 
-SECRET="zk-test-secret-0123456789"
+SECRET=$(openssl rand -hex 32)   # per-run, so no value is committed
 NAME="SECRET_FILENAME_12345.dat"
 PORT=${PORT:-14435}
 METRICS=${METRICS:-14437}
