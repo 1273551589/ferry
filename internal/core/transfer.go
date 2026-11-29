@@ -1,0 +1,625 @@
+package core
+
+import (
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/sleep/ferry/internal/errs"
+	"github.com/sleep/ferry/internal/fs"
+	"github.com/sleep/ferry/internal/proto"
+	"github.com/zeebo/blake3"
+)
+
+// DefaultChunkSize matches docs/03's performance budget: the smallest unit of
+// resumable progress that still amortises a frame header.
+const DefaultChunkSize = 1 << 20
+
+// Config tunes one transfer. Zero values are replaced by defaults, so the
+// caller only sets what it cares about.
+type Config struct {
+	ChunkSize uint32
+	// Window is the flow-control ceiling: bytes that may be in flight before the
+	// sender must wait for an ACK. It bounds sender memory.
+	Window int64
+	// AckEvery sends an ACK after this many chunks even if the window is not
+	// full, so a slow trickle still makes durable progress. The receiver also
+	// ACKs on every half window of bytes, which is what keeps a sender whose
+	// window is full from stalling.
+	AckEvery int
+	// OnProgress is called after each chunk lands. It must not block.
+	OnProgress func(done, total int64)
+	// Cancel, when closed, aborts the transfer on the local side: the sender
+	// stops producing and tells the peer, the receiver discards the part file.
+	// A nil channel never fires.
+	Cancel <-chan struct{}
+}
+
+func (c Config) chunkSize() uint32 {
+	if c.ChunkSize == 0 {
+		return DefaultChunkSize
+	}
+	return c.ChunkSize
+}
+
+func (c Config) window() int64 {
+	if c.Window <= 0 {
+		// Default: two full chunk windows, so one round trip of ACK latency does
+		// not stall the pipe.
+		return int64(2 * c.chunkSize())
+	}
+	return c.Window
+}
+
+func (c Config) ackEvery() int {
+	if c.AckEvery <= 0 {
+		return 8
+	}
+	return c.AckEvery
+}
+
+// Manifest describes one file to send.
+type Manifest struct {
+	// Path is the local file to read.
+	Path string
+	// RelPath is the receiver-side relative path. It is untrusted input at the
+	// far end and is validated there by fs.SafeJoin.
+	RelPath string
+}
+
+// Result summarises a completed transfer.
+type Result struct {
+	Files      int
+	Bytes      int64
+	Duration   time.Duration
+	Throughput float64 // bytes per second
+}
+
+func hashFile(path string, chunkSize uint32) ([32]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return [32]byte{}, errs.ErrNotFound.Wrap(err)
+	}
+	defer f.Close()
+	h := blake3.New()
+	buf := make([]byte, chunkSize)
+	if _, err := io.CopyBuffer(h, f, buf); err != nil {
+		return [32]byte{}, errs.ErrDiskIO.Wrap(err)
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out, nil
+}
+
+func newSessionID() (proto.SessionID, error) {
+	var id proto.SessionID
+	if _, err := rand.Read(id[:]); err != nil {
+		return id, errs.ErrInternal.Wrap(err)
+	}
+	return id, nil
+}
+
+// Send pushes one file over conn and waits for DONE. It is synchronous: the
+// caller gets a Result or an error, never a half-finished transfer that looks
+// successful.
+func Send(conn Conn, m Manifest, cfg Config) (Result, error) {
+	if conn == nil {
+		return Result{}, errs.ErrInternal.Wrap(errors.New("nil conn"))
+	}
+	if m.Path == "" {
+		return Result{}, errs.ErrNotFound.Wrap(errors.New("empty path"))
+	}
+	info, err := os.Stat(m.Path)
+	if err != nil {
+		return Result{}, errs.ErrNotFound.Wrap(err)
+	}
+	if info.IsDir() {
+		return Result{}, errs.ErrIsDir
+	}
+	chunkSize := cfg.chunkSize()
+	start := time.Now()
+
+	sum, err := hashFile(m.Path, chunkSize)
+	if err != nil {
+		return Result{}, err
+	}
+	sid, err := newSessionID()
+	if err != nil {
+		return Result{}, err
+	}
+	rel := m.RelPath
+	if rel == "" {
+		rel = filepath.Base(m.Path)
+	}
+	offer := proto.Offer{
+		SessionID:  sid,
+		TotalFiles: 1,
+		TotalBytes: uint64(info.Size()),
+		ChunkSize:  chunkSize,
+		Items: []proto.FileItem{{
+			FileID:   1,
+			RelPath:  rel,
+			Size:     uint64(info.Size()),
+			Mode:     uint32(info.Mode().Perm()),
+			MtimeMS:  info.ModTime().UnixMilli(),
+			FileHash: sum,
+		}},
+	}
+	parts, err := proto.SplitOffer(offer)
+	if err != nil {
+		return Result{}, err
+	}
+	for _, p := range parts {
+		if err := conn.Send(p); err != nil {
+			return Result{}, err
+		}
+	}
+	f, err := conn.Recv()
+	if err != nil {
+		return Result{}, err
+	}
+	switch p := f.Payload.(type) {
+	case proto.Accept:
+		if p.SessionID != sid {
+			return Result{}, errs.ErrFrame.Wrap(errors.New("accept for another session"))
+		}
+	case proto.Reject:
+		return Result{}, errs.ErrUnauthorized.WithHint(rejectReason(p.Reason))
+	default:
+		return Result{}, errs.ErrFrame.Wrap(fmt.Errorf("expected ACCEPT, got %T", f.Payload))
+	}
+
+	total := info.Size()
+	// One channel carries whatever the ACK reader sees that is not an ACK, so the
+	// connection always has exactly one consumer.
+	deferred := make(chan proto.Frame, 4)
+
+	errCh := make(chan error, 1)
+	if err := sendChunks(conn, sid, m.Path, chunkSize, total, deferred, errCh, cfg); err != nil {
+		return Result{}, err
+	}
+	if err := conn.Send(proto.Frame{Type: proto.FileEndType, Payload: proto.FileEnd{
+		SessionID: sid, FileID: 1, FileHash: sum, OK: true,
+	}}); err != nil {
+		return Result{}, err
+	}
+	// The receiver verifies the whole-file hash before it says DONE. Anything
+	// less would let a corrupt transfer report success. Trailing ACKs may still
+	// be in flight, so keep reading until the terminal frame arrives.
+	var done proto.Done
+	gotDone := false
+	for !gotDone {
+		var f proto.Frame
+		select {
+		case f = <-deferred:
+		case err := <-errCh:
+			return Result{}, err
+		}
+		switch p := f.Payload.(type) {
+		case proto.Done:
+			done, gotDone = p, true
+		case proto.Ack:
+			continue
+		case proto.Error:
+			return Result{}, errs.New(p.Code, p.Msg).WithHint("receiver reported a failure")
+		default:
+			return Result{}, errs.ErrFrame.Wrap(fmt.Errorf("expected DONE, got %T", f.Payload))
+		}
+	}
+	if done.SessionID != sid || done.BytesVerified != uint64(total) {
+		return Result{}, errs.ErrFileHash.Wrap(fmt.Errorf("done reports %d/%d bytes", done.BytesVerified, total))
+	}
+	elapsed := time.Since(start)
+	r := Result{Files: 1, Bytes: total, Duration: elapsed}
+	if s := elapsed.Seconds(); s > 0 {
+		r.Throughput = float64(total) / s
+	}
+	return r, nil
+}
+
+func rejectReason(r uint8) string {
+	switch r {
+	case 1:
+		return "receiver rejected the offer"
+	case 2:
+		return "receiver is not paired"
+	case 3:
+		return "receiver has no space"
+	}
+	return "receiver rejected the transfer"
+}
+
+// sendChunks pushes CHUNK frames while honouring the in-flight window. One
+// goroutine produces frames and one consumes them over a bounded channel, so
+// the producer blocks on backpressure instead of growing a buffer, and the
+// connection sees exactly one sender and one receiver at all times.
+func sendChunks(conn Conn, sid proto.SessionID, path string, chunkSize uint32, total int64, deferred chan<- proto.Frame, readerErr chan error, cfg Config) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return errs.ErrNotFound.Wrap(err)
+	}
+	defer f.Close()
+
+	window := cfg.window()
+	// Leave room for one more than the window so the producer can always hand off
+	// the chunk that fills the window before it starts waiting for an ACK.
+	depth := int(window/int64(chunkSize)) + 1
+	if depth < 2 {
+		depth = 2
+	}
+	outbound := make(chan proto.Frame, depth)
+
+	var acked int64
+	var mu sync.Mutex
+	ackSignal := make(chan struct{}, 1)
+	readDone := make(chan struct{})
+	writerErr := make(chan error, 1)
+
+	// Reader: the only goroutine that calls Recv.
+	go func() {
+		defer close(readDone)
+		for {
+			frame, err := conn.Recv()
+			if err != nil {
+				readerErr <- err
+				return
+			}
+			switch p := frame.Payload.(type) {
+			case proto.Ack:
+				if p.SessionID != sid {
+					readerErr <- errs.ErrFrame.Wrap(errors.New("ack for another session"))
+					return
+				}
+				mu.Lock()
+				// AckedBytes is cumulative for the file: replace, never add.
+				if int64(p.AckedBytes) > acked {
+					acked = int64(p.AckedBytes)
+				}
+				mu.Unlock()
+				select {
+				case ackSignal <- struct{}{}:
+				default:
+				}
+			case proto.Cancel:
+				// A cancel can arrive at any moment. Hand it to the scheduler so
+				// the producer stops instead of filling a queue nobody drains.
+				select {
+				case deferred <- frame:
+				default:
+				}
+				readerErr <- errs.ErrTimeout.WithHint(fmt.Sprintf("peer cancelled: reason %d", p.Reason))
+				return
+			default:
+				// Anything that is not an ACK belongs to a later phase (DONE or an
+				// ERROR). Hand it over instead of competing for the connection.
+				if deferred != nil {
+					deferred <- frame
+				}
+				return
+			}
+		}
+	}()
+
+	// Writer: the only goroutine that calls Send. It exits when outbound closes.
+	go func() {
+		for frame := range outbound {
+			if err := conn.Send(frame); err != nil {
+				writerErr <- err
+				return
+			}
+		}
+		writerErr <- nil
+	}()
+
+	produce := func() error {
+		buf := make([]byte, chunkSize)
+		var index uint32
+		var sent int64
+		for {
+			n, rerr := io.ReadFull(f, buf)
+			if rerr == io.EOF {
+				return nil
+			}
+			if rerr != nil && rerr != io.ErrUnexpectedEOF {
+				return errs.ErrDiskIO.Wrap(rerr)
+			}
+			data := buf[:n]
+			// Copy out of the read buffer: frames may sit in a queue while the
+			// next chunk overwrites buf, so sharing it would corrupt payloads in
+			// flight. A real transport marshals immediately, but that is the
+			// transport's guarantee to make, not something the scheduler bets on.
+			payload := make([]byte, n)
+			copy(payload, data)
+			frame := proto.Frame{Type: proto.ChunkType, Payload: proto.Chunk{
+				SessionID:  sid,
+				FileID:     1,
+				ChunkIndex: index,
+				Offset:     uint64(sent),
+				DataHash:   blake3.Sum256(payload),
+				Data:       payload,
+			}}
+			// A full outbound queue means the peer has not consumed enough frames;
+			// wait for either room or an ACK instead of deadlocking on the send.
+			for queued := false; !queued; {
+				select {
+				case outbound <- frame:
+					queued = true
+				case err := <-readerErr:
+					return err
+				case <-ackSignal:
+					// An ACK frees window space, which is what the consumer needs.
+				case <-cfg.Cancel:
+					return errs.ErrTimeout.WithHint("transfer cancelled locally")
+				}
+			}
+			sent += int64(n)
+			index++
+			if cfg.OnProgress != nil {
+				cfg.OnProgress(sent, total)
+			}
+			if rerr == io.ErrUnexpectedEOF {
+				return nil
+			}
+			for {
+				mu.Lock()
+				outstanding := sent - acked
+				mu.Unlock()
+				if outstanding <= window {
+					break
+				}
+				select {
+				case <-ackSignal:
+				case err := <-readerErr:
+					return err
+				}
+			}
+		}
+	}
+
+	produceErr := produce()
+	close(outbound)
+	sendErr := <-writerErr
+	if produceErr != nil {
+		return produceErr
+	}
+	if sendErr != nil {
+		return sendErr
+	}
+	// The reader stays alive: it is the only consumer of the connection and will
+	// deliver the terminal frame to the deferred channel when it arrives.
+	_ = readDone
+	return nil
+}
+
+// Receive accepts one offered file, lands it atomically and verifies the hash.
+// dstDir is the receive root; every RelPath is validated against it.
+func Receive(conn Conn, dstDir string, cfg Config) (Result, error) {
+	if conn == nil {
+		return Result{}, errs.ErrInternal.Wrap(errors.New("nil conn"))
+	}
+	if dstDir == "" {
+		return Result{}, errs.ErrNotFound.Wrap(errors.New("empty destination"))
+	}
+	start := time.Now()
+
+	// OFFER may arrive in shards; join until a full manifest is assembled.
+	var parts []proto.Frame
+	var offer proto.Offer
+	for {
+		f, err := conn.Recv()
+		if err != nil {
+			return Result{}, err
+		}
+		if f.Type != proto.OfferType {
+			return Result{}, errs.ErrFrame.Wrap(fmt.Errorf("expected OFFER, got %T", f.Payload))
+		}
+		parts = append(parts, f)
+		offer, err = proto.JoinOffers(parts)
+		if err == nil {
+			break
+		}
+		if len(parts) > 4096 {
+			return Result{}, errs.ErrFrame.Wrap(errors.New("offer never completed"))
+		}
+	}
+	if offer.TotalFiles != 1 || len(offer.Items) != 1 {
+		return Result{}, errs.ErrFrame.Wrap(fmt.Errorf("this transfer path handles one file, offer had %d", offer.TotalFiles))
+	}
+	item := offer.Items[0]
+	// SafeJoin is the security boundary: it rejects traversal, reserved names,
+	// links and over-long components before any byte touches disk.
+	target, err := fs.SafeJoin(dstDir, item.RelPath)
+	if err != nil {
+		_ = conn.Send(proto.Frame{Type: proto.RejectType, Payload: proto.Reject{SessionID: offer.SessionID, Reason: 4}})
+		return Result{}, err
+	}
+	if err := fs.CheckSpace(dstDir, item.Size); err != nil {
+		_ = conn.Send(proto.Frame{Type: proto.RejectType, Payload: proto.Reject{SessionID: offer.SessionID, Reason: 3}})
+		return Result{}, err
+	}
+	// Parent directories must exist; AtomicWriter deliberately does not create
+	// them, so a missing path is reported instead of guessed at.
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return Result{}, errs.ErrPerm.Wrap(err)
+	}
+	// AtomicWriter itself re-validates and pins the parent, so this handle is
+	// not a capability that can be raced.
+	w, err := fs.NewAtomicWriter(dstDir, item.RelPath)
+	if err != nil {
+		return Result{}, err
+	}
+	done := false
+	defer func() {
+		if !done {
+			_ = w.Close()
+		}
+	}()
+
+	var token [32]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return Result{}, errs.ErrInternal.Wrap(err)
+	}
+	if err := conn.Send(proto.Frame{Type: proto.AcceptType, Payload: proto.Accept{
+		SessionID:   offer.SessionID,
+		ResumeToken: token,
+		AcceptedIDs: []uint32{item.FileID},
+	}}); err != nil {
+		return Result{}, err
+	}
+
+	// The offer names the chunk size the sender used; it only affects the size
+	// hint for resume, since chunks carry their own length.
+	whole := blake3.New()
+	words := make([]uint64, 1)
+	sinceAck := 0
+	ackedBytes := int64(0)
+	// Trigger an ACK after half a window of new bytes so the sender's window
+	// never fills completely while it waits for us.
+	ackBytes := cfg.window() / 2
+	if ackBytes < int64(cfg.chunkSize()) {
+		ackBytes = int64(cfg.chunkSize())
+	}
+	var received int64
+	highest := int64(0)
+	flush := func() error {
+		if sinceAck == 0 {
+			return nil
+		}
+		sinceAck = 0
+		ackedBytes = highest
+		return conn.Send(proto.Frame{Type: proto.AckType, Payload: proto.Ack{
+			SessionID:  offer.SessionID,
+			FileID:     item.FileID,
+			Bitmap:     proto.Bitmap{Base: 0, Words: append([]uint64(nil), words...)},
+			AckedBytes: uint64(highest),
+		}})
+	}
+	for {
+		select {
+		case <-cfg.Cancel:
+			_ = conn.Send(proto.Frame{Type: proto.CancelType, Payload: proto.Cancel{
+				SessionID: offer.SessionID, Reason: 1,
+			}})
+			return Result{}, errs.ErrTimeout.WithHint("transfer cancelled locally")
+		default:
+		}
+		f, err := conn.Recv()
+		if err != nil {
+			return Result{}, err
+		}
+		switch p := f.Payload.(type) {
+		case proto.Chunk:
+			if p.SessionID != offer.SessionID || p.FileID != item.FileID {
+				return Result{}, errs.ErrFrame.Wrap(errors.New("chunk for another session"))
+			}
+			// Verify the chunk before writing: a corrupt chunk must never reach
+			// the part file, or the whole-file hash would be computed over bad
+			// data.
+			if got := blake3.Sum256(p.Data); got != p.DataHash {
+				_ = conn.Send(proto.Frame{Type: proto.ErrorType, Payload: proto.Error{
+					Code: errs.CodeChunkCorrupt, Msg: "chunk hash mismatch", Retryable: true,
+				}})
+				return Result{}, errs.ErrChunkCorrupt
+			}
+			if p.Offset != uint64(received) {
+				return Result{}, errs.ErrFrame.Wrap(fmt.Errorf("chunk offset %d, expected %d", p.Offset, received))
+			}
+			if _, err := w.Write(p.Data); err != nil {
+				return Result{}, err
+			}
+			// Keep a running hash over exactly the bytes accepted into the file,
+			// so FILE_END verifies what landed rather than what was intended.
+			_, _ = whole.Write(p.Data)
+			received += int64(len(p.Data))
+			if received > highest {
+				highest = received
+			}
+			idx := int(p.ChunkIndex / 64)
+			for idx >= len(words) {
+				words = append(words, 0)
+			}
+			words[idx] |= 1 << (p.ChunkIndex % 64)
+			sinceAck++
+			if cfg.OnProgress != nil {
+				cfg.OnProgress(received, int64(item.Size))
+			}
+			if sinceAck >= cfg.ackEvery() || received-ackedBytes >= ackBytes {
+				if err := flush(); err != nil {
+					return Result{}, err
+				}
+			}
+		case proto.Cancel:
+			// The peer will not send anything else, and waiting for an
+			// acknowledgement of our own error frame would deadlock: return now
+			// and let Close tear the connection down.
+			_ = conn.Send(proto.Frame{Type: proto.ErrorType, Payload: proto.Error{
+				Code: errs.CodeTimeout, Msg: "cancelled by sender",
+			}})
+			return Result{}, errs.ErrTimeout.WithHint(fmt.Sprintf("sender cancelled: reason %d", p.Reason))
+		case proto.FileEnd:
+			if p.SessionID != offer.SessionID {
+				return Result{}, errs.ErrFrame.Wrap(errors.New("file end for another session"))
+			}
+			if received != int64(item.Size) {
+				return Result{}, errs.ErrFileHash.Wrap(fmt.Errorf("received %d of %d bytes", received, item.Size))
+			}
+			if err := flush(); err != nil {
+				return Result{}, err
+			}
+			// Every chunk was hash-checked before it was written, so the running
+			// hash over the accepted chunk bytes is the hash of the part file.
+			var got [32]byte
+			copy(got[:], whole.Sum(nil))
+			if got != item.FileHash {
+				_ = conn.Send(proto.Frame{Type: proto.ErrorType, Payload: proto.Error{
+					Code: errs.CodeFileHash, Msg: "file hash mismatch", Retryable: false,
+				}})
+				return Result{}, errs.ErrFileHash
+			}
+			if err := w.Commit(); err != nil {
+				return Result{}, err
+			}
+			done = true
+			if err := conn.Send(proto.Frame{Type: proto.DoneType, Payload: proto.Done{
+				SessionID:     offer.SessionID,
+				FilesDone:     1,
+				BytesVerified: uint64(received),
+			}}); err != nil {
+				return Result{}, err
+			}
+			elapsed := time.Since(start)
+			r := Result{Files: 1, Bytes: received, Duration: elapsed}
+			if s := elapsed.Seconds(); s > 0 {
+				r.Throughput = float64(received) / s
+			}
+			return r, nil
+		default:
+			return Result{}, errs.ErrFrame.Wrap(fmt.Errorf("unexpected %T while receiving", f.Payload))
+		}
+	}
+}
+
+// RunPair drives Send and Receive against a connected pair. It exists so tests
+// and the CLI share exactly one scheduling path.
+func RunPair(sender, receiver Conn, m Manifest, dstDir string, cfg Config) (sendRes, recvRes Result, sendErr, recvErr error) {
+	return RunPairConfig(sender, receiver, m, dstDir, cfg, cfg)
+}
+
+// RunPairConfig is RunPair with independent per-side configuration, which a
+// cancellation test needs: the receiver decides when to abort.
+func RunPairConfig(sender, receiver Conn, m Manifest, dstDir string, sendCfg, recvCfg Config) (sendRes, recvRes Result, sendErr, recvErr error) {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		recvRes, recvErr = Receive(receiver, dstDir, recvCfg)
+	}()
+	sendRes, sendErr = Send(sender, m, sendCfg)
+	wg.Wait()
+	return
+}
