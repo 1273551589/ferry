@@ -79,6 +79,9 @@ func newServeCmd() *cobra.Command {
 				UDPAddr:     udpAddr,
 				MetricsAddr: metricsAddr,
 			}
+			if os.Getenv("FERRY_RELAY_DEBUG") != "" {
+				srv.DebugLog = func(line string) { fmt.Fprintln(os.Stderr, "[dbg] "+line) }
+			}
 			srv.OnSession = func(tokenID string, in, out int64, d time.Duration) {
 				// Aggregate only: token label, byte counts, duration. No address, no
 				// device id, no filename — the relay does not have them.

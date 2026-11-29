@@ -6,9 +6,6 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-// quicListenerAlias hides the quic type from the test file.
-type quicListenerAlias = quic.Listener
-
 // quicDial opens a plain QUIC connection to the relay with no verification, which
 // is correct here: the relay is authenticated by the token, and the payload by
 // the peers' own keys.

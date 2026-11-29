@@ -305,3 +305,13 @@ func (r *MemoryTrustRepo) List() ([]TrustedDevice, error) {
 }
 
 var _ TrustRepo = (*MemoryTrustRepo)(nil)
+
+// PrivateKeyForRelay returns the raw Ed25519 private key so the Noise layer can
+// use it as a static key.
+//
+// This is the one place the private key leaves the identity type. It exists
+// because Noise needs the key material itself, not a signing oracle. The caller
+// must not persist or log it; relayclient uses it only to derive a session key.
+func (i *Identity) PrivateKeyForRelay() ed25519.PrivateKey {
+	return append(ed25519.PrivateKey(nil), i.key...)
+}

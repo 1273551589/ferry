@@ -50,7 +50,10 @@ type Server struct {
 	MetricsAddr string
 	// OnSession logs one line per completed session, aggregate only.
 	OnSession func(tokenID string, bytesIn, bytesOut int64, d time.Duration)
-	Stats     Stats
+	// DebugLog, when set, receives join diagnostics. It exists for tests and for an
+	// operator debugging a pairing problem; production leaves it nil.
+	DebugLog func(string)
+	Stats    Stats
 }
 
 // Serve runs both listeners until ctx is cancelled.
@@ -105,6 +108,11 @@ func (s *Server) serveConn(ctx context.Context, conn *quic.Conn) {
 		_ = conn.CloseWithError(0x11, "bad join")
 		return
 	}
+	if s.DebugLog != nil {
+		// The hint is the only pairing key. Printing it is how an operator (and a
+		// test) can see that two clients are not looking for each other.
+		s.DebugLog(fmt.Sprintf("join hint=%x token=%s", req.SessionHint, req.Token[:min(4, len(req.Token))]))
+	}
 	pc := &quicConn{stream: stream, conn: conn, addr: conn.RemoteAddr().String()}
 	peer, err := s.Relay.Join(req, pc)
 	if err != nil {
@@ -116,14 +124,20 @@ func (s *Server) serveConn(ctx context.Context, conn *quic.Conn) {
 		return
 	}
 	if peer == nil {
-		// This side was the waiter: the partner that arrived owns the pump. Tell it
-		// the pairing succeeded, or the client blocks forever on a status that will
-		// never come.
+		// This side was the waiter: the partner that arrived owns the pump, so this
+		// goroutine has nothing to copy. Tell the client the pairing succeeded and
+		// then stay alive on the connection.
 		//
-		// Then hand the connection over and return without closing: the pump
-		// goroutine reads and writes through this same stream, so a defer here
-		// would cut the transfer off. The pump closes both when it finishes.
+		// Returning immediately would drop the last reference to the QUIC
+		// connection in this goroutine; the pump runs in another goroutine and
+		// closes both ends when it finishes. Blocking here keeps this side's
+		// resources owned for exactly as long as the session lasts, which is what
+		// the pump expects.
 		_, _ = pc.Write(StatusReply)
+		// Wait for the session to end rather than for the whole relay to shut down:
+		// the pump closes this connection when the transfer finishes, which ends the
+		// QUIC connection's own context.
+		<-conn.Context().Done()
 		return
 	}
 	_, _ = pc.Write(StatusReply)
@@ -327,3 +341,13 @@ func (s *Server) serveLoop(ctx context.Context, ln *quic.Listener) {
 		go s.serveConn(ctx, conn)
 	}
 }
+
+// ListenForTest exposes the QUIC listener so a caller (or a test) can learn the
+// bound port before anyone dials it. Production uses Serve, which binds and
+// accepts in one call.
+func ListenForTest(addr string, r *Relay) (*quic.Listener, error) {
+	return quic.ListenAddr(addr, relayTLS(), quicConfig())
+}
+
+// ServeLoop accepts connections on an already-bound listener until ctx ends.
+func (s *Server) ServeLoop(ctx context.Context, ln *quic.Listener) { s.serveLoop(ctx, ln) }

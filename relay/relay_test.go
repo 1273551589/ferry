@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go"
+
 	"github.com/sleep/ferry/internal/errs"
 )
 
@@ -433,10 +435,7 @@ func TestMetricsDoNotLeakFilenames(t *testing.T) {
 	}
 }
 
-func quicListen(addr string) (*quicListener, error) { return listenForTest(addr) }
-
-// quicListener aliases the quic listener so the test file does not import quic.
-type quicListener = quicListenerAlias
+func quicListen(addr string) (*quic.Listener, error) { return ListenForTest(addr, nil) }
 
 // runClient connects, joins, and exchanges a known payload with the peer.
 //

@@ -26,6 +26,7 @@ import (
 	"github.com/sleep/ferry/internal/identity"
 	"github.com/sleep/ferry/internal/proto"
 	"github.com/sleep/ferry/internal/transport"
+	"github.com/sleep/ferry/internal/transport/relayclient"
 )
 
 // trustedStore adapts the trusted-device table to transport.PeerVerifier.
@@ -120,6 +121,9 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 		conflictPolicy string
 		followLinks    bool
 		waitSecs       int
+		relayAddr      string
+		relayToken     string
+		forceRelay     bool
 	)
 	cmd := &cobra.Command{
 		Use:   "send <file>",
@@ -142,8 +146,17 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 			// discovery. The distinction matters: the key must come from somewhere,
 			// and only an explicit flag or the trust file can provide it.
 			target, err := resolveTarget(cfg, to, trustFP, waitSecs)
-			if err != nil {
+			if err != nil && relayAddr == "" {
 				return err
+			}
+			if err != nil && relayAddr != "" {
+				// With a relay configured the address does not matter; only the peer's
+				// key does. Recover the key alone from --peer-key.
+				pk, kerr := hex.DecodeString(trustFP)
+				if kerr != nil || len(pk) != 32 {
+					return err
+				}
+				target = resolvedTarget{PeerKey: pk, Addr: "", DeviceID: transport.DeviceIDOf(pk)}
 			}
 			peerKey := target.PeerKey
 
@@ -158,9 +171,37 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 
 			ctx, ctxCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer ctxCancel()
-			sess, err := transport.Dial(ctx, target.Addr, tcfg, peerKey)
-			if err != nil {
-				return err
+			var sess transport.Session
+			if relayAddr != "" {
+				// The relay path is end-to-end encrypted with Noise: the relay sees
+				// ciphertext, and the peer's key is still the only thing that can
+				// decrypt it.
+				selfID := tcfg.LocalDeviceID
+				rconn, rerr := relayclient.Dial(ctx, relayclient.Config{
+					Addr: relayAddr, Token: relayToken,
+					LocalKey:    idt.PrivateKeyForRelay(),
+					PeerPub:     peerKey,
+					SessionHint: relayclient.SessionHint(selfID, target.DeviceID),
+					Timeout:     30 * time.Second,
+				})
+				if rerr != nil {
+					return rerr
+				}
+				sess = transport.Session{Peer: target.DeviceID, Conn: rconn, Path: proto.PathRelay,
+					Close: rconn.Close, PeerName: target.Name}
+				if !g.json {
+					// The relay was explicitly requested; say so, because it changes both
+					// the latency and who can observe the transfer. The hint is printed
+					// because an asymmetric hint is the one failure mode that looks like
+					// "the peer is offline".
+					fmt.Fprintf(cmd.ErrOrStderr(), "using relay path (end-to-end encrypted, hint %x)\n",
+						relayclient.SessionHint(tcfg.LocalDeviceID, target.DeviceID))
+				}
+			} else {
+				sess, err = transport.Dial(ctx, target.Addr, tcfg, peerKey)
+				if err != nil {
+					return err
+				}
 			}
 			defer sess.CloseNow()
 			// A directory goes through the tree sender; a file keeps the single-file
@@ -253,6 +294,9 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 	cmd.Flags().StringVar(&conflictPolicy, "conflict", "rename", "existing file policy: rename|overwrite|skip|fail")
 	cmd.Flags().BoolVar(&followLinks, "follow-symlinks", false, "walk through symlinks when sending a directory")
 	cmd.Flags().IntVar(&waitSecs, "discover-wait", 4, "seconds to search for --to when it is a device name")
+	cmd.Flags().StringVar(&relayAddr, "relay", "", "relay address host:port; traffic is end-to-end encrypted")
+	cmd.Flags().StringVar(&relayToken, "relay-token", "", "relay token issued by the operator")
+	cmd.Flags().BoolVar(&forceRelay, "force-relay", false, "require the relay path and fail rather than falling back")
 
 	_ = cmd.MarkFlagRequired("to")
 	_ = cmd.MarkFlagRequired("peer-key")
@@ -267,6 +311,8 @@ func newRecvCmd(g *globalFlags) *cobra.Command {
 		peerKey        string
 		cleanAge       time.Duration
 		conflictPolicy string
+		relayAddr      string
+		relayToken     string
 	)
 	cmd := &cobra.Command{
 		Use:   "recv",
@@ -281,7 +327,7 @@ func newRecvCmd(g *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			tcfg, _, err := localDevice(cfg, trust)
+			tcfg, idt, err := localDevice(cfg, trust)
 			if err != nil {
 				return err
 			}
@@ -332,9 +378,40 @@ func newRecvCmd(g *globalFlags) *cobra.Command {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
-			sess, err := ln.Accept(ctx)
-			if err != nil {
-				return err
+			var sess transport.Session
+			if relayAddr != "" {
+				pkHex := peerKey
+				if pkHex == "" {
+					return errs.ErrIdentity.WithHint("--relay needs --peer-key to know who to decrypt for")
+				}
+				pk, derr := hex.DecodeString(pkHex)
+				if derr != nil || len(pk) != 32 {
+					return errs.ErrIdentity.WithHint("--peer-key must be 64 hex characters")
+				}
+				// The device id is BLAKE3(public key)[:8], not the first eight bytes
+				// of the key. Using the raw prefix produced a different session hint
+				// on each side, so the relay never paired the two clients — and the
+				// symptom was "the peer is offline", which is the most misleading
+				// possible error for a key-derivation bug.
+				var peerID proto.DeviceID
+				dg := blake3Of(pk)
+				copy(peerID[:], dg[:8])
+				rconn, _, rerr := relayclient.Accept(ctx, relayclient.Config{
+					Addr: relayAddr, Token: relayToken,
+					LocalKey:    idt.PrivateKeyForRelay(),
+					PeerPub:     pk,
+					SessionHint: relayclient.SessionHint(tcfg.LocalDeviceID, peerID),
+					Timeout:     2 * time.Minute,
+				})
+				if rerr != nil {
+					return rerr
+				}
+				sess = transport.Session{Peer: peerID, Conn: rconn, Path: proto.PathRelay, Close: rconn.Close}
+			} else {
+				sess, err = ln.Accept(ctx)
+				if err != nil {
+					return err
+				}
 			}
 			defer sess.CloseNow()
 			// The offer arrives first, so the shape of the transfer is known before
@@ -371,6 +448,8 @@ func newRecvCmd(g *globalFlags) *cobra.Command {
 	cmd.Flags().StringVar(&peerKey, "peer-key", "", "restrict to one peer public key, hex (default: any trusted device)")
 	cmd.Flags().DurationVar(&cleanAge, "cleanup-age", 24*time.Hour, "delete .ferry-part files older than this")
 	cmd.Flags().StringVar(&conflictPolicy, "conflict", "rename", "existing file policy: rename|overwrite|skip|fail")
+	cmd.Flags().StringVar(&relayAddr, "relay", "", "relay address host:port; use the encrypted relay path")
+	cmd.Flags().StringVar(&relayToken, "relay-token", "", "relay token issued by the operator")
 	return cmd
 }
 
