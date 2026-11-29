@@ -8,7 +8,7 @@ Ferry 是一个跨设备快传系统：Mac ⇄ NAS ⇄ Windows ⇄ Android ⇄ �
 
 ## 现在能用了
 
-单文件传输已经完整可用，实测数据：
+文件、目录、浏览器都能收，实测数据：
 
 ```bash
 # 一端
@@ -27,6 +27,11 @@ sent 16777216 bytes in 180ms (88.6 MiB/s)
 | 中断后续传（64 MiB 传了 15 MiB 被杀） | 从 23% 继续，SHA-256 一致 |
 | 嵌套目录 `/a/b/c/` | 自动创建，`.ferry-part` 无残留 |
 | 路径穿越 `../../../tmp/x` | 拒绝，零字节落盘 |
+| 目录树 3000 文件 / 30 目录 | 全部传完，抽样字节一致 |
+| 四种冲突策略 | rename / overwrite / skip / fail 均实测 |
+| 浏览器接收（HTTPS + 二维码） | 3 MiB + 10 B，两文件 `verified: true` |
+| 设备发现 | 190 ms（预算 2 秒） |
+| relay 零知识 | 57 字节应答，进程内搜不到 payload 名 |
 
 ## 快速开始
 
@@ -49,7 +54,7 @@ $ ferry send ./file.bin --to <对方IP>:4434 --peer-key <对方公钥>
 
 ## 已完成 / 未完成
 
-**完成**（Step 0-6，226 个测试，`go test ./... -race` 全绿）
+**完成**（Step 0-12，19.4k 行 Go / 287 个测试 / `go test ./... -race` 全绿）
 
 | 模块 | 内容 |
 |---|---|
@@ -57,19 +62,20 @@ $ ferry send ./file.bin --to <对方IP>:4434 --peer-key <对方公钥>
 | `internal/identity` | Ed25519 身份、6 位配对码、信任库接口 |
 | `internal/fs` | 路径穿越防御（20 例全对）、`os.Root` 钉住的原子落盘、稀疏文件 |
 | `internal/store` | SQLite 四表 · 单行位图 · 事务化合并（修掉并发丢位） |
-| `internal/transport` | QUIC + **证书钉扎**（不用 CA）+ 握手状态机 · 真实 UDP |
-| `internal/core` | 调度器、流控、取消、真实字节校验 |
-| 续传 | `RESUME_STATE` 交换、断链保留 part、取消丢弃 part |
+| `internal/transport` | QUIC + **证书钉扎**（不用 CA）+ 握手 · 路径竞速 · 手写 STUN |
+| `internal/core` | 调度器、流控、取消、目录树、四种冲突策略 |
+| `internal/discovery` | mDNS（手写 DNS 报文）+ UDP 广播，190ms 发现 |
+| `internal/web` | 浏览器接收端 · 7.1 KB 页面 · 手写 QR 编码器 |
+| `relay/` | 盲转发中继 · 零知识 · 7.9 MB 静态二进制 |
+| CLI | 13 个命令 · `--json` 全覆盖 · TTY 感知进度条 · 语义化退出码 |
 
 **未完成**
 
-- 目录与多文件（Step 7）
-- 设备发现 mDNS（Step 8）
-- Web 浏览器接收端（Step 10）
-- 中继 + Noise（Step 11）
-- NAT 打洞（Step 12）
-- 移动端与托盘（Step 13）
-- CLI 的 `--json` 已有，但进度条之外的可观测性还很少
+- **Noise IK 端到端**（Step 11 缺口）：relay 现在只做盲转发，TLS 在 relay 处终止，
+  它能读到密文结构。要真正端到端需要套 Noise
+- **UPnP / NAT-PMP、真实跨 NAT 打洞**（Step 12 缺口）：路径选择的框架验证过，
+  但它的 WAN 输入没接上
+- 移动端与桌面壳（Step 13）
 
 ## 文档索引
 
@@ -85,10 +91,25 @@ $ ferry send ./file.bin --to <对方IP>:4434 --peer-key <对方公钥>
 验收报告：`docs/acceptance/` — 每个模块一份，含真实命令输出，
 以及**审核中发现的真实缺陷**（不是「实现完成」四个字）。
 
+## 命令一览
+
+```bash
+ferry whoami                    # 本机身份
+ferry trust <id> <pk> [--as N]  # 登记对端（校验 id == BLAKE3(pk)[:8]）
+ferry devices [--wait N]        # 发现同网设备（190ms）
+ferry send <路径> --to <目标>    # 文件、目录、stdin(-)
+ferry recv                      # 收一次
+ferry listen                    # 持续收
+ferry web <路径>                 # 浏览器接收（二维码）
+ferry path <device> [--verbose]  # 路径与实测 RTT
+ferry config show|validate|path  # 配置
+ferry-relay serve|issue|healthcheck
+```
+
 ## 一句话技术栈
 
 Go 1.27 · QUIC(quic-go) · BLAKE3 · Ed25519 · pure-Go SQLite(modernc) ·
-`os.Root` + `Renameat` 落盘 · 单静态二进制
+手写 STUN / QR / DNS（能审计的字节比依赖更重要）· 单静态二进制
 
 ## 三个关键设计决定
 
@@ -108,3 +129,7 @@ Go 1.27 · QUIC(quic-go) · BLAKE3 · Ed25519 · pure-Go SQLite(modernc) ·
 **路径安全在接收方。** 编解码层只拒绝结构非法（空、控制字符），
 `..` 和绝对路径由接收方的 `SafeJoin` 用自己的根目录判定。
 让发送方替接收方做决定，只会得到一个看不懂的 `E_FRAME`。详见 ADR-009。
+
+**relay 不 import `internal/proto`。** 它没有帧解析、没有文件名概念、没有落盘状态。
+它的全部状态是一个配对表加六个聚合计数器——这让"零知识"可以被检查，
+而不是一句承诺。详见 phase-11 验收报告与 `test/security/relay_zk.sh`。
