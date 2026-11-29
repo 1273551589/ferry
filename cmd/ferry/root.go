@@ -76,6 +76,7 @@ through a relay when not — with resumable, end-to-end encrypted transfers.`,
 		newRecvCmd(g),
 		newWhoamiCmd(g),
 		newTrustCmd(g),
+		newDevicesCmd(g),
 	)
 	return root
 }

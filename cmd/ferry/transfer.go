@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 
 	"github.com/sleep/ferry/internal/config"
 	"github.com/sleep/ferry/internal/core"
+	"github.com/sleep/ferry/internal/discovery"
 	"github.com/sleep/ferry/internal/errs"
 	"github.com/sleep/ferry/internal/fs"
 	"github.com/sleep/ferry/internal/identity"
@@ -274,6 +277,31 @@ func newRecvCmd(g *globalFlags) *cobra.Command {
 				return err
 			}
 			defer ln.Close()
+
+			// Announce ourselves over both discovery mechanisms so the sender can
+			// find this machine without being told an address. Failure here is
+			// non-fatal: discovery is a convenience, and a user who knows the
+			// address can still send.
+			port := config.DefaultListenPort
+			if _, p, err := net.SplitHostPort(ln.Addr().String()); err == nil {
+				if n, err := strconv.Atoi(p); err == nil {
+					port = n
+				}
+			}
+			ann := discovery.Announcement{
+				Version: 1, DeviceID: tcfg.LocalDeviceID, Name: tcfg.LocalName,
+				Port: uint16(port), Features: tcfg.Features, Platform: tcfg.Platform,
+			}
+			// This process answers probes on the well-known port; the probe/reply
+			// socket used by `devices` binds an ephemeral port of its own.
+			if bc, err := discovery.ListenResponder(cfg.Network.BroadcastPort, ann); err == nil {
+				defer bc.Stop()
+			}
+			if md, err := discovery.ListenMDNS(ann, ""); err == nil {
+				defer md.Stop()
+				_ = md.Announce()
+				md.QueryEvery(30 * time.Second)
+			}
 			if !g.json {
 				fmt.Fprintf(cmd.ErrOrStderr(), "listening on %s, saving into %s\n", ln.Addr(), dest)
 			}
@@ -492,4 +520,117 @@ func receiveAny(conn core.Conn, dest string, conflict core.Conflict) (core.TreeR
 		return res, false, err
 	}
 	return res, true, nil
+}
+
+// newDevicesCmd lists peers found on the local network.
+func newDevicesCmd(g *globalFlags) *cobra.Command {
+	var (
+		timeoutS int
+		listen   int
+		iface    string
+	)
+	cmd := &cobra.Command{
+		Use:   "devices",
+		Short: "List Ferry devices on the local network",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := g.resolve()
+			if err != nil {
+				return err
+			}
+			idt, err := identity.LoadOrCreate()
+			if err != nil {
+				return err
+			}
+			ann := discovery.Announcement{
+				Version:  1,
+				DeviceID: deviceIDOfIdentity(idt),
+				Name:     cfg.Device.Name,
+				Port:     uint16(listen),
+				Features: proto.FeatureResume,
+				Platform: 1,
+			}
+			copy(ann.FPrefix[:], idt.DeviceID()[:8])
+
+			reg := discovery.NewRegistry()
+			// Both mechanisms run at once; the registry merges by device id.
+			if b, berr := discovery.ListenBroadcast(cfg.Network.BroadcastPort, ann, func(d discovery.Device, src string) {
+				reg.Observe(d, src)
+			}); berr == nil {
+				defer b.Stop()
+				_ = b.Probe()
+				b.ProbeEvery(1500 * time.Millisecond)
+			}
+			if m, merr := discovery.ListenMDNS(ann, iface); merr == nil {
+				defer m.Stop()
+				m.OnDevice(func(d discovery.Device, src string) { reg.Observe(d, src) })
+				m.QueryEvery(2 * time.Second)
+			}
+
+			deadline := time.After(time.Duration(timeoutS) * time.Second)
+			ticker := time.NewTicker(200 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-deadline:
+					goto done
+				case <-ticker.C:
+					// Stop early once something shows up: waiting the full timeout
+					// after a hit only makes the command feel slow.
+					if len(reg.Online()) > 0 {
+						select {
+						case <-time.After(500 * time.Millisecond):
+						case <-deadline:
+						}
+						goto done
+					}
+				}
+			}
+		done:
+			listed := reg.List()
+			// Trust comes from the file, never from the announcement.
+			trust, _ := loadTrust(trustPath(cfg))
+			for i := range listed {
+				if _, ok := trust.devices[hex.EncodeToString(listed[i].ID[:])]; ok {
+					listed[i].Trusted = true
+				}
+			}
+			if g.json {
+				enc := json.NewEncoder(cmd.OutOrStdout())
+				enc.SetIndent("", "  ")
+				out := make([]map[string]any, 0, len(listed))
+				for _, d := range listed {
+					out = append(out, map[string]any{
+						"id": hex.EncodeToString(d.ID[:]), "name": d.Name,
+						"addr": d.Addr, "port": d.Port, "platform": d.Platform,
+						"features": d.Features, "trusted": d.Trusted,
+						"online": d.Online, "source": d.Source,
+						"fp_prefix": string(d.FPrefix[:]),
+					})
+				}
+				return enc.Encode(out)
+			}
+			if len(listed) == 0 {
+				fmt.Fprintln(cmd.OutOrStdout(), "no devices found")
+				return nil
+			}
+			for _, d := range listed {
+				state := "online"
+				if !d.Online {
+					state = "offline"
+				}
+				trusted := ""
+				if d.Trusted {
+					trusted = " trusted"
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "%-14s %-20s %-16s port %-5d %s%s (%s)\n",
+					d.Name, hex.EncodeToString(d.ID[:]), d.Addr, d.Port, state, trusted, d.Source)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().IntVar(&timeoutS, "wait", 3, "seconds to listen for answers")
+	cmd.Flags().IntVar(&listen, "listen-port", config.DefaultListenPort, "port to advertise")
+	cmd.Flags().StringVar(&iface, "iface", "", "interface to advertise on (default: first private IPv4)")
+	return cmd
 }
