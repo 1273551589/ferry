@@ -20,6 +20,14 @@ import (
 	"github.com/zeebo/blake3"
 )
 
+// DeviceIDOf exposes the derivation so callers that hold a raw public key — the
+// CLI resolving a --peer-key — can compute the same id the handshake will.
+func DeviceIDOf(pk ed25519.PublicKey) proto.DeviceID {
+	var id proto.DeviceID
+	copy(id[:], deviceIDOf(pk))
+	return id
+}
+
 // deviceIDOf is the docs/02 rule: the low 8 bytes of BLAKE3(pubkey). It must be
 // byte-identical to internal/identity.DeviceID, which is asserted by a test.
 func deviceIDOf(pk ed25519.PublicKey) []byte {

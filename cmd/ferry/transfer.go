@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -118,6 +119,7 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 		trustFP        string
 		conflictPolicy string
 		followLinks    bool
+		waitSecs       int
 	)
 	cmd := &cobra.Command{
 		Use:   "send <file>",
@@ -136,10 +138,14 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			peerKey, err := hex.DecodeString(trustFP)
-			if err != nil || len(peerKey) != 32 {
-				return errs.ErrIdentity.WithHint("--peer-key must be 64 hex characters")
+			// --to accepts host:port (with --peer-key) or a device name found by
+			// discovery. The distinction matters: the key must come from somewhere,
+			// and only an explicit flag or the trust file can provide it.
+			target, err := resolveTarget(cfg, to, trustFP, waitSecs)
+			if err != nil {
+				return err
 			}
+			peerKey := target.PeerKey
 
 			// Ctrl-C aborts the transfer instead of killing the process mid-write.
 			cancel := make(chan struct{})
@@ -152,13 +158,18 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 
 			ctx, ctxCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer ctxCancel()
-			sess, err := transport.Dial(ctx, to, tcfg, peerKey)
+			sess, err := transport.Dial(ctx, target.Addr, tcfg, peerKey)
 			if err != nil {
 				return err
 			}
 			defer sess.CloseNow()
 			// A directory goes through the tree sender; a file keeps the single-file
 			// path, which has resume support.
+			// "-" reads the payload from stdin, which is what makes `tar c | ferry
+			// send -` work without a temp file.
+			if args[0] == "-" {
+				return sendFromStdin(cmd, sess, asName, tcfg, g)
+			}
 			info, statErr := os.Stat(args[0])
 			if statErr == nil && info.IsDir() {
 				files, dirs := 0, 0
@@ -198,18 +209,24 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 			if rel == "" {
 				rel = filepath.Base(args[0])
 			}
+			var bar *progress
+			if !g.json {
+				bar = newProgress(cmd.ErrOrStderr(), info.Size(), rel, false)
+			}
 			res, err := core.Send(sess.Conn, core.Manifest{Path: args[0], RelPath: rel}, core.Config{
 				Cancel: cancel,
 				OnProgress: func(done, total int64) {
-					if g.json || total == 0 {
-						return
+					if bar != nil {
+						bar.update(done)
 					}
-					fmt.Fprintf(cmd.ErrOrStderr(), "\r%d / %d bytes (%.0f%%)",
-						done, total, float64(done)/float64(total)*100)
 				},
 			})
-			if !g.json {
-				fmt.Fprintln(cmd.ErrOrStderr())
+			if bar != nil {
+				if err != nil {
+					fmt.Fprintln(cmd.ErrOrStderr())
+				} else {
+					bar.finish()
+				}
 			}
 			if err != nil {
 				return err
@@ -230,6 +247,8 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 	cmd.Flags().StringVar(&trustFP, "peer-key", "", "peer's Ed25519 public key, hex (required)")
 	cmd.Flags().StringVar(&conflictPolicy, "conflict", "rename", "existing file policy: rename|overwrite|skip|fail")
 	cmd.Flags().BoolVar(&followLinks, "follow-symlinks", false, "walk through symlinks when sending a directory")
+	cmd.Flags().IntVar(&waitSecs, "discover-wait", 4, "seconds to search for --to when it is a device name")
+
 	_ = cmd.MarkFlagRequired("to")
 	_ = cmd.MarkFlagRequired("peer-key")
 	return cmd
@@ -633,4 +652,72 @@ func newDevicesCmd(g *globalFlags) *cobra.Command {
 	cmd.Flags().IntVar(&listen, "listen-port", config.DefaultListenPort, "port to advertise")
 	cmd.Flags().StringVar(&iface, "iface", "", "interface to advertise on (default: first private IPv4)")
 	return cmd
+}
+
+// sendFromStdin streams stdin as a single file named by --as.
+func sendFromStdin(cmd *cobra.Command, sess transport.Session, asName string, tcfg transport.Config, g *globalFlags) error {
+	rel := asName
+	if rel == "" {
+		rel = "stdin.bin"
+	}
+	// The scheduler reads from a path, so stdin goes through a temp file. The
+	// alternative — teaching the sender to read a pipe — would break resume,
+	// which needs random access to the source.
+	tmp, err := os.CreateTemp("", "ferry-stdin-*")
+	if err != nil {
+		return errs.ErrDiskIO.Wrap(err)
+	}
+	defer os.Remove(tmp.Name())
+	n, err := io.Copy(tmp, cmd.InOrStdin())
+	if err != nil {
+		_ = tmp.Close()
+		return errs.ErrDiskIO.Wrap(err)
+	}
+	if err := tmp.Close(); err != nil {
+		return errs.ErrDiskIO.Wrap(err)
+	}
+	var bar *progress
+	if !g.json {
+		bar = newProgress(cmd.ErrOrStderr(), n, rel, false)
+	}
+	res, err := core.Send(sess.Conn, core.Manifest{Path: tmp.Name(), RelPath: rel}, core.Config{
+		OnProgress: func(done, total int64) {
+			if bar != nil {
+				bar.update(done)
+			}
+		},
+	})
+	if bar != nil {
+		if err != nil {
+			fmt.Fprintln(cmd.ErrOrStderr())
+		} else {
+			bar.finish()
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if g.json {
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{
+			"bytes": res.Bytes, "duration": res.Duration.String(),
+		})
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), "sent %d bytes from stdin in %v\n", res.Bytes, res.Duration.Round(time.Millisecond))
+	return nil
+}
+
+// splitHostPort and atoi keep the listen command free of extra imports.
+func splitHostPort(addr string) (string, string, error) {
+	return net.SplitHostPort(addr)
+}
+
+func atoi(s string, fallback int) int {
+	n := 0
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return fallback
+		}
+		n = n*10 + int(r-'0')
+	}
+	return n
 }
