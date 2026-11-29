@@ -133,10 +133,15 @@ func (s *Server) serveConn(ctx context.Context, conn *quic.Conn) {
 		// closes both ends when it finishes. Blocking here keeps this side's
 		// resources owned for exactly as long as the session lasts, which is what
 		// the pump expects.
+		// The partner that triggered the pairing owns the pump and will close both
+		// streams when it finishes. This side only has to report success and then
+		// stay out of the way.
+		//
+		// Ordering matters: the pump may already be copying, and our status write
+		// must not race with its reads. Writing before waiting is fine because the
+		// two directions are independent QUIC streams logically, but the write can
+		// fail if the pump already closed the connection, which is not an error.
 		_, _ = pc.Write(StatusReply)
-		// Wait for the session to end rather than for the whole relay to shut down:
-		// the pump closes this connection when the transfer finishes, which ends the
-		// QUIC connection's own context.
 		<-conn.Context().Done()
 		return
 	}

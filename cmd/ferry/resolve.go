@@ -47,7 +47,11 @@ func resolveTarget(cfg config.Config, to, peerKeyHex string, waitSecs int) (reso
 			name = e.name
 		}
 		if !strings.Contains(to, ":") {
-			return resolvedTarget{}, errs.ErrNotFound.WithHint("--to needs host:port when --peer-key is used")
+			// Without an address the caller is presumably going through a relay, where
+			// the peer's key is the only thing that matters. Returning the key with an
+			// empty address lets that path proceed; the direct path will fail later
+			// with a clear "no address" from the dial.
+			return resolvedTarget{PeerKey: pk, DeviceID: id, Name: name}, nil
 		}
 		return resolvedTarget{Addr: to, PeerKey: pk, DeviceID: id, Name: name}, nil
 	}

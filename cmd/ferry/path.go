@@ -13,6 +13,7 @@ import (
 	"github.com/sleep/ferry/internal/errs"
 	"github.com/sleep/ferry/internal/proto"
 	"github.com/sleep/ferry/internal/transport"
+	"github.com/sleep/ferry/internal/transport/relayclient"
 )
 
 // newPathCmd shows how this machine would reach a peer right now.
@@ -22,10 +23,12 @@ import (
 // rather than just that it is.
 func newPathCmd(g *globalFlags) *cobra.Command {
 	var (
-		verbose bool
-		stunSrv string
-		timeout time.Duration
-		peerKey string
+		verbose    bool
+		stunSrv    string
+		timeout    time.Duration
+		peerKey    string
+		relayAddr  string
+		relayToken string
 	)
 	cmd := &cobra.Command{
 		Use:   "path <device>",
@@ -40,7 +43,7 @@ func newPathCmd(g *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			tcfg, _, err := localDevice(cfg, trust)
+			tcfg, idt, err := localDevice(cfg, trust)
 			if err != nil {
 				return err
 			}
@@ -74,12 +77,47 @@ func newPathCmd(g *globalFlags) *cobra.Command {
 			// LAN and WAN are the same dial today: the transport has one direct path.
 			// Relay is only offered when one is configured, because pretending a path
 			// exists would make `ferry path` lie.
-			attempts := []transport.Attempt{{
-				Kind: proto.PathLAN, Name: "lan",
-				Dial: func(ctx context.Context) (transport.Session, error) {
-					return transport.Dial(ctx, target.Addr, tcfg, target.PeerKey)
-				},
-			}}
+			// Build one attempt per usable path. The relay is only offered when one is
+			// configured: showing a path the machine cannot take would make this
+			// command lie, which is worse than showing fewer rows.
+			var attempts []transport.Attempt
+			if target.Addr != "" {
+				attempts = append(attempts, transport.Attempt{
+					Kind: proto.PathLAN, Name: "lan",
+					Dial: func(ctx context.Context) (transport.Session, error) {
+						return transport.Dial(ctx, target.Addr, tcfg, target.PeerKey)
+					},
+				})
+			}
+			if relayAddr != "" {
+				attempts = append(attempts, transport.Attempt{
+					Kind: proto.PathRelay, Name: "relay",
+					Dial: func(ctx context.Context) (transport.Session, error) {
+						peerID := target.DeviceID
+						pk := target.PeerKey
+						if len(pk) != 32 {
+							return transport.Session{}, errs.ErrIdentity.WithHint("--peer-key is needed to probe the relay")
+						}
+						rconn, err := relayclient.Dial(ctx, relayclient.Config{
+							Addr: relayAddr, Token: relayToken,
+							LocalKey:    idt.PrivateKeyForRelay(),
+							PeerPub:     pk,
+							SessionHint: relayclient.SessionHint(tcfg.LocalDeviceID, peerID),
+							Timeout:     10 * time.Second,
+						})
+						if err != nil {
+							return transport.Session{}, err
+						}
+						return transport.Session{
+							Peer: peerID, Conn: rconn, Path: proto.PathRelay,
+							Close: rconn.Close, PeerName: target.Name,
+						}, nil
+					},
+				})
+			}
+			if len(attempts) == 0 {
+				return errs.ErrNotFound.WithHint("nothing to probe: pass host:port or --relay")
+			}
 			got, raceErr := sel.Race(context.Background(), target.DeviceID, attempts)
 			if got.Session.Close != nil {
 				defer got.Session.CloseNow()
@@ -136,6 +174,8 @@ func newPathCmd(g *globalFlags) *cobra.Command {
 	cmd.Flags().StringVar(&stunSrv, "stun", transport.DefaultSTUNServers[0], "STUN server to query for the local mapping")
 	cmd.Flags().DurationVar(&timeout, "timeout", 5*time.Second, "how long to race paths")
 	cmd.Flags().StringVar(&peerKey, "peer-key", "", "peer's Ed25519 public key, hex (with host:port)")
+	cmd.Flags().StringVar(&relayAddr, "relay", "", "also probe this relay host:port")
+	cmd.Flags().StringVar(&relayToken, "relay-token", "", "relay token for the probe")
 	return cmd
 }
 
