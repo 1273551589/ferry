@@ -3,6 +3,9 @@
 /dist/
 cover.out
 *.test
+# `go build` in the repo root drops these here
+/ferry
+/ferry-relay
 
 # Local state and secrets — never commit these
 /state.db
