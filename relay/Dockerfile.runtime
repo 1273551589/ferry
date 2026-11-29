@@ -1,0 +1,13 @@
+# Runtime-only image for the ferry relay.
+#
+# The binary is built on the machine that runs this build (static, CGO off), so
+# this stage needs no Go toolchain and no package manager. That matters on the
+# NAS: the image registry it can reach has been unreliable, and a build that
+# needs golang:alpine is a build that fails when the mirror changes.
+FROM scratch
+COPY ferry-relay /ferry-relay
+EXPOSE 4435/udp 4437/tcp
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+  CMD ["/ferry-relay", "healthcheck", "--addr", "127.0.0.1:4437"]
+ENTRYPOINT ["/ferry-relay"]
+CMD ["serve"]
