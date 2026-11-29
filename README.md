@@ -133,3 +133,7 @@ Go 1.27 · QUIC(quic-go) · BLAKE3 · Ed25519 · pure-Go SQLite(modernc) ·
 **relay 不 import `internal/proto`。** 它没有帧解析、没有文件名概念、没有落盘状态。
 它的全部状态是一个配对表加六个聚合计数器——这让"零知识"可以被检查，
 而不是一句承诺。详见 phase-11 验收报告与 `test/security/relay_zk.sh`。
+
+## License
+
+MIT — see [LICENSE](LICENSE).
