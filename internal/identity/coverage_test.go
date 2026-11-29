@@ -157,7 +157,7 @@ func TestLoadAtErrors(t *testing.T) {
 // file behind when it does.
 func TestSaveAtErrors(t *testing.T) {
 	// Relies on a 0500 directory rejecting writes, which Windows does not do.
-	defer testskip.SkipIfNotUnixPermissionModel(t)
+	testskip.SkipIfNotUnixPermissionModel(t)
 	if os.Geteuid() != 0 {
 		dir := t.TempDir()
 		locked := filepath.Join(dir, "locked")

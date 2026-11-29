@@ -16,7 +16,7 @@ import (
 
 func TestKeyPerm(t *testing.T) { TestKeyRoundTripAndPermission(t) }
 func TestPublicLifecycle(t *testing.T) {
-	defer testskip.SkipIfNotUnixPermissionModel(t)
+	testskip.SkipIfNotUnixPermissionModel(t)
 	t.Setenv("HOME", t.TempDir())
 	p, e := KeyPath()
 	if e != nil {
