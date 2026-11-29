@@ -1,0 +1,40 @@
+# Ferry relay on the NAS.
+#
+# network_mode: host is the only arrangement that has worked reliably on 飞牛
+# (fnOS): bridge networking intercepts UDP in ways that break QUIC, and the NAS
+# runs network_service with its own policy routing.
+#
+# Memory is capped because the NAS also runs Ollama, MSLX and a dozen containers
+# on 14 GB. The relay's own footprint is two 64 KiB buffers per session.
+services:
+  ferry-relay:
+    image: ferry-relay:local
+    build:
+      context: ..
+      dockerfile: relay/Dockerfile
+    container_name: ferry-relay
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      # The secret signs client tokens. Keep it in .env next to this file.
+      FERRY_RELAY_SECRET: "${FERRY_RELAY_SECRET:?set FERRY_RELAY_SECRET in .env}"
+      GOMEMLIMIT: 200MiB
+    command:
+      - serve
+      - --listen
+      - "0.0.0.0:4435"
+      - --metrics
+      - "127.0.0.1:4437"
+    mem_limit: 300m
+    # The relay never writes to disk; a read-only root is a cheap guarantee that
+    # it cannot start.
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"

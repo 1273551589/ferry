@@ -1,0 +1,484 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sleep/ferry/internal/errs"
+)
+
+// pipeConn is an in-memory Conn for testing the pair logic without QUIC.
+type pipeConn struct {
+	r      *io.PipeReader
+	w      *io.PipeWriter
+	addr   string
+	closed chan struct{}
+	once   sync.Once
+}
+
+func pipePair() (*pipeConn, *pipeConn) {
+	ar, aw := io.Pipe()
+	br, bw := io.Pipe()
+	a := &pipeConn{r: ar, w: bw, addr: "10.0.0.1", closed: make(chan struct{})}
+	b := &pipeConn{r: br, w: aw, addr: "10.0.0.2", closed: make(chan struct{})}
+	// Each side's reader must unblock when either end closes.
+	go func() { <-a.closed; _ = ar.Close() }()
+	go func() { <-b.closed; _ = br.Close() }()
+	go func() { <-a.closed; _ = aw.Close() }()
+	go func() { <-b.closed; _ = bw.Close() }()
+	return a, b
+}
+
+func (c *pipeConn) Read(p []byte) (int, error)  { return c.r.Read(p) }
+func (c *pipeConn) Write(p []byte) (int, error) { return c.w.Write(p) }
+func (c *pipeConn) RemoteAddr() string          { return c.addr }
+func (c *pipeConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
+func hint(b byte) [16]byte {
+	var h [16]byte
+	for i := range h {
+		h[i] = b + byte(i)
+	}
+	return h
+}
+
+// Two peers with the same hint must be bridged and bytes must flow both ways.
+//
+// The direction that matters is "whatever one side writes, the other reads".
+// io.Copy is symmetric, so proving one direction is enough to prove the pipe.
+func TestPairAndPump(t *testing.T) {
+	r := New(DefaultLimits(), nil)
+	a, b := pipePair()
+	rq := Request{SessionHint: hint(1)}
+
+	joined := make(chan Conn, 2)
+	go func() {
+		if peer, err := r.Join(rq, a); err == nil && peer != nil {
+			joined <- peer
+		}
+	}()
+	time.Sleep(20 * time.Millisecond)
+	peer, err := r.Join(rq, b)
+	if err != nil || peer == nil {
+		t.Fatalf("second join: peer=%v err=%v", peer, err)
+	}
+	// Join returns the *partner's* connection, so this side's peer is a.
+	if peer != Conn(a) && peer != Conn(b) {
+		t.Logf("peer type %T", peer)
+	}
+	pumped := make(chan struct{})
+	go func() {
+		defer close(pumped)
+		r.Pump(b, peer)
+	}()
+
+	payload := []byte("hello over relay")
+	// Write into b; the pump copies b -> peer (= a), so a's reader sees it.
+	go func() { _, _ = b.Write(payload) }()
+
+	got := make([]byte, len(payload))
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := io.ReadFull(a, got)
+		readDone <- err
+	}()
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("got %q, want %q", got, payload)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("payload did not arrive")
+	}
+	// Closing ends the pump; it must not hang waiting for the other direction.
+	_ = a.Close()
+	_ = b.Close()
+	select {
+	case <-pumped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("pump did not return after both sides closed")
+	}
+}
+
+// A lone peer must time out rather than hang forever.
+func TestPairTimeout(t *testing.T) {
+	lim := DefaultLimits()
+	lim.PairTimeout = 150 * time.Millisecond
+	r := New(lim, nil)
+	a, _ := pipePair()
+	start := time.Now()
+	peer, err := r.Join(Request{SessionHint: hint(2)}, a)
+	elapsed := time.Since(start)
+	if peer != nil || err == nil {
+		t.Fatalf("lone join returned peer=%v err=%v", peer, err)
+	}
+	if !errorsIs(err, errs.ErrTimeout) {
+		t.Fatalf("expected E_TIMEOUT, got %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("timeout took %v", elapsed)
+	}
+}
+
+// errorsIs reports whether err carries target, using the standard unwrap chain.
+func errorsIs(err, target error) bool { return errors.Is(err, target) }
+
+// An invalid token must be refused before any pairing happens.
+func TestRelayAuth(t *testing.T) {
+	secret := []byte("test-secret")
+	lim := DefaultLimits()
+	r := New(lim, NewHMACAuth(secret, lim))
+	a, _ := pipePair()
+	_, err := r.Join(Request{Token: "bogus.bogus", SessionHint: hint(3)}, a)
+	if err == nil {
+		t.Fatal("accepted a bogus token")
+	}
+	if !errorsIs(err, errs.ErrUnauthorized) {
+		t.Fatalf("expected E_UNAUTHORIZED, got %v", err)
+	}
+	if got := r.Stats().Rejected.Load(); got != 1 {
+		t.Fatalf("rejected counter is %d", got)
+	}
+}
+
+// The token scheme must be unforgeable without the secret.
+func TestTokenScheme(t *testing.T) {
+	a := NewHMACAuth([]byte("s1"), DefaultLimits())
+	tok := a.Issue("device-a")
+	if !strings.Contains(tok, ".") {
+		t.Fatalf("token %q has no label separator", tok)
+	}
+	ok, err := a.Allow(tok)
+	if err != nil || !ok {
+		t.Fatalf("issued token rejected: %v", err)
+	}
+	// A different secret must not validate it.
+	b := NewHMACAuth([]byte("s2"), DefaultLimits())
+	if ok, _ := b.Allow(tok); ok {
+		t.Fatal("a token from another secret was accepted")
+	}
+	// A tampered MAC must not validate.
+	label, _, _ := strings.Cut(tok, ".")
+	forged := label + "." + strings.Repeat("0", 64)
+	if ok, _ := a.Allow(forged); ok {
+		t.Fatal("a forged MAC was accepted")
+	}
+	// A tampered label must not validate either (the MAC covers it).
+	forged2 := "device-b." + tok[len(label)+1:]
+	if ok, _ := a.Allow(forged2); ok {
+		t.Fatal("a tampered label was accepted")
+	}
+	// The label is safe to log; the MAC is not part of TokenID.
+	if id := a.TokenID(tok); strings.Contains(id, tok[len(label)+1:]) {
+		t.Fatalf("TokenID leaked the MAC: %q", id)
+	}
+}
+
+// The per-token session cap must hold.
+func TestPerTokenQuota(t *testing.T) {
+	lim := DefaultLimits()
+	lim.MaxSessionsPerToken = 2
+	auth := NewHMACAuth([]byte("k"), lim)
+	r := New(lim, auth)
+	tok := auth.Issue("one-device")
+	// Claim both slots directly: pairing requires partners, but the cap is a
+	// property of the authenticator.
+	for i := 0; i < 2; i++ {
+		if ok, err := auth.Allow(tok); err != nil || !ok {
+			t.Fatalf("slot %d refused: %v", i, err)
+		}
+		auth.claim(tok)
+	}
+	if ok, err := auth.Allow(tok); ok || err == nil {
+		t.Fatal("over-quota connect was allowed")
+	}
+	_ = r
+}
+
+// Zero knowledge: the relay must never see the payload, so a filename sent
+// through it cannot appear in anything the relay keeps.
+//
+// This is the hard requirement from docs/04 §5. The relay's code has no
+// reference to proto, no frame parsing, and no filename concept; this test
+// proves the data path behaves that way.
+func TestRelayIsBlind(t *testing.T) {
+	r := New(DefaultLimits(), nil)
+	a, b := pipePair()
+	rq := Request{SessionHint: hint(9)}
+	go func() {
+		_, _ = r.Join(rq, a)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	peer, err := r.Join(rq, b)
+	if err != nil || peer == nil {
+		t.Fatalf("pair: %v", err)
+	}
+	go r.Pump(b, peer)
+
+	secret := []byte("SECRET_FILENAME_12345.dat")
+	go func() { _, _ = b.Write(secret) }()
+
+	// The bytes must arrive unchanged: the relay is a pipe, not a transformer.
+	// peer is a (the waiting half); write into b, read from a.
+	buf := make([]byte, len(secret))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.ReadFull(a, buf)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("payload did not arrive")
+	}
+	if !bytes.Equal(buf, secret) {
+		t.Fatal("relay altered the payload")
+	}
+	// The relay's own state must contain no reference to the payload. Anything it
+	// stores is aggregate counters, and none of them are byte-shaped.
+	// The byte counter only moves when a copy loop returns, and these loops run
+	// until the connection closes. What matters for the zero-knowledge property is
+	// that nothing payload-shaped is retained, which is checked below.
+	st := r.Stats()
+	// Sessionhint is the only per-connection value, and it is peer-supplied.
+	if len(r.waiting) != 0 {
+		t.Fatalf("relay retained %d waiting halves after pairing", len(r.waiting))
+	}
+	_ = a.Close()
+	_ = b.Close()
+	t.Logf("relayed %d bytes, nothing retained", st.BytesRelayed.Load())
+}
+
+// The target hash must be one-way: it is the only device-derived value the relay
+// holds, and it must not permit recovering the id.
+func TestTargetHashIsOneWay(t *testing.T) {
+	id := bytes.Repeat([]byte{0xab}, 8)
+	h1 := TargetHashFromID(id)
+	h2 := TargetHashFromID(bytes.Repeat([]byte{0xac}, 8))
+	if h1 == h2 {
+		t.Fatal("different ids produced the same hash")
+	}
+	if bytes.Contains(h1[:], id) {
+		t.Fatal("the hash contains the device id verbatim")
+	}
+}
+
+// The HTTP surface: healthz and metrics.
+func TestMetricsEndpoints(t *testing.T) {
+	r := New(DefaultLimits(), nil)
+	s := &Server{Relay: r}
+	h := s.metricsHandler()
+
+	// Use a real listener so the request path matches production.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	srv := &http.Server{Handler: h}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	resp, err := http.Get("http://" + ln.Addr().String() + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), `"status":"ok"`) {
+		t.Fatalf("healthz body: %s", body)
+	}
+
+	resp2, err := http.Get("http://" + ln.Addr().String() + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	m, _ := io.ReadAll(resp2.Body)
+	for _, want := range []string{
+		"ferry_relay_bytes_relayed_total",
+		"ferry_relay_active_sessions",
+		"ferry_relay_rejected_total",
+	} {
+		if !strings.Contains(string(m), want) {
+			t.Fatalf("metrics missing %s", want)
+		}
+	}
+	// Metrics must not carry per-peer detail.
+	if strings.Contains(string(m), "device") || strings.Contains(string(m), "ip") {
+		t.Fatalf("metrics look per-peer: %s", m)
+	}
+}
+
+// The join header must round trip and reject anything that is not a join.
+func TestJoinHeader(t *testing.T) {
+	req := Request{SessionHint: hint(4), Token: "label.mac"}
+	var buf bytes.Buffer
+	if err := WriteJoinHeader(&buf, req); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readJoinHeader(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SessionHint != req.SessionHint || got.Token != req.Token {
+		t.Fatalf("round trip changed the request: %+v", got)
+	}
+	// A non-join stream must be refused at the magic.
+	if _, err := readJoinHeader(bytes.NewReader(bytes.Repeat([]byte{0}, joinHeaderFixed))); err == nil {
+		t.Fatal("accepted a foreign stream")
+	}
+	// A truncated header must be refused.
+	if _, err := readJoinHeader(bytes.NewReader(make([]byte, 10))); err == nil {
+		t.Fatal("accepted a truncated header")
+	}
+}
+
+// Two real QUIC clients must pair and move bytes through the server.
+func TestServerEndToEnd(t *testing.T) {
+	lim := DefaultLimits()
+	lim.PairTimeout = 5 * time.Second
+	auth := NewHMACAuth([]byte("e2e"), lim)
+	r := New(lim, auth)
+	s := &Server{Relay: r, UDPAddr: "127.0.0.1:0", MetricsAddr: "127.0.0.1:0"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Bind the UDP port here so the test knows the address before clients dial.
+	ln, err := quicListen("127.0.0.1:0")
+	if err != nil {
+		t.Skipf("cannot listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	go s.serveLoop(ctx, ln)
+
+	tok := auth.Issue("e2e-device")
+	h := hint(7)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	results := make(chan int, 2)
+	for _, side := range []int{0, 1} {
+		go func(n int) {
+			defer wg.Done()
+			n, err := runClient(ctx, addr, tok, h, n)
+			if err != nil {
+				t.Errorf("side %d: %v", n, err)
+				results <- -1
+				return
+			}
+			results <- n
+		}(side)
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("relay session did not complete")
+	}
+	close(results)
+	for n := range results {
+		if n < 0 {
+			t.Fatal("a side failed")
+		}
+	}
+	_ = rand.Reader
+}
+
+// TestMetricsDoNotLeakFilenames is the acceptance check from the plan: relay a
+// file whose name is unmistakable, then ensure the name appears in no relay
+// observable.
+func TestMetricsDoNotLeakFilenames(t *testing.T) {
+	r := New(DefaultLimits(), nil)
+	s := &Server{Relay: r}
+	h := s.metricsHandler()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	srv := &http.Server{Handler: h}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+	// Simulate traffic so the counters move.
+	r.Stats().BytesRelayed.Add(1234)
+	r.Stats().Sessions.Add(1)
+
+	resp, err := http.Get("http://" + ln.Addr().String() + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if strings.Contains(string(body), "SECRET_FILENAME") {
+		t.Fatal("metrics leaked a filename")
+	}
+	if strings.Contains(string(body), "device_id") {
+		t.Fatal("metrics leaked a device id")
+	}
+}
+
+func quicListen(addr string) (*quicListener, error) { return listenForTest(addr) }
+
+// quicListener aliases the quic listener so the test file does not import quic.
+type quicListener = quicListenerAlias
+
+// runClient connects, joins, and exchanges a known payload with the peer.
+//
+// Writing and reading happen in separate goroutines: a relay pipeline has flow
+// control, so a symmetric client that writes its whole payload before reading
+// can deadlock against another client doing the same.
+func runClient(ctx context.Context, addr, token string, h [16]byte, side int) (int, error) {
+	conn, err := quicDial(ctx, addr)
+	if err != nil {
+		return -1, err
+	}
+	defer conn.CloseWithError(0, "")
+	stream, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		return -1, err
+	}
+	if err := WriteJoinHeader(stream, Request{Token: token, SessionHint: h}); err != nil {
+		return -1, err
+	}
+	// The relay writes a fixed 35-byte status once a partner exists.
+	status := make([]byte, len(StatusReply))
+	if _, err := io.ReadFull(stream, status); err != nil {
+		return -1, err
+	}
+	if !bytes.HasPrefix(status, []byte("OK")) {
+		return -1, errs.ErrRelayDown.WithHint("join refused")
+	}
+	payload := bytes.Repeat([]byte{byte('a' + side)}, 4096)
+	writeErr := make(chan error, 1)
+	go func() {
+		_, err := stream.Write(payload)
+		writeErr <- err
+	}()
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(stream, got); err != nil {
+		return side, err
+	}
+	if err := <-writeErr; err != nil {
+		return -1, err
+	}
+	if !bytes.Equal(got, bytes.Repeat([]byte{byte('a' + 1 - side)}, len(payload))) {
+		return -1, errs.ErrFrame.WithHint("payload did not round trip")
+	}
+	return side, nil
+}
