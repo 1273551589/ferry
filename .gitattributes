@@ -1,0 +1,5 @@
+# Normalise line endings: the Go toolchain and GitHub's UI both assume LF, and a
+# Windows checkout that rewrites them produces diffs nobody made.
+* text=auto eol=lf
+*.png binary
+*.jpg binary

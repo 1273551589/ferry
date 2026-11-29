@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 
@@ -125,12 +126,40 @@ type Overrides struct {
 	RelayToken *string
 }
 
+// maxNameBytes is the DNS label limit. Device names travel in mDNS TXT records
+// and as a hostname label, so 63 bytes is a protocol constraint, not a style one.
+const maxNameBytes = 63
+
+// truncateName shortens a hostname to the DNS label limit without splitting a
+// multi-byte rune, which would leave an invalid UTF-8 name.
+func truncateName(name string) string {
+	if len(name) <= maxNameBytes {
+		return name
+	}
+	cut := maxNameBytes
+	for cut > 0 && !utf8.RuneStart(name[cut]) {
+		cut--
+	}
+	// Trim a trailing separator so the result does not end in "-" or ".".
+	out := strings.TrimRight(name[:cut], "-.")
+	if out == "" {
+		return "ferry"
+	}
+	return out
+}
+
 // Defaults returns the built-in configuration.
+//
+// The default name comes from the hostname, which CI runners and some corporate
+// laptops exceed. Truncating here rather than failing in Validate means a long
+// hostname produces a working configuration instead of an unusable one; a name the
+// user typed is still checked strictly.
 func Defaults() Config {
 	host, err := os.Hostname()
 	if err != nil || host == "" {
 		host = "ferry"
 	}
+	host = truncateName(host)
 	return Config{
 		Device: Device{Name: host},
 		Network: Network{
@@ -339,8 +368,8 @@ func (c Config) Validate() error {
 		return errs.ErrInternal.Wrap(fmt.Errorf("device.name is empty")).
 			WithHint("set [device] name, or pass --name")
 	}
-	if len(c.Device.Name) > 63 {
-		return errs.ErrInternal.Wrap(fmt.Errorf("device.name is %d bytes, max 63", len(c.Device.Name))).
+	if len(c.Device.Name) > maxNameBytes {
+		return errs.ErrInternal.Wrap(fmt.Errorf("device.name is %d bytes, max %d", len(c.Device.Name), maxNameBytes)).
 			WithHint("use a shorter --name")
 	}
 

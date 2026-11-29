@@ -1,0 +1,26 @@
+# golangci-lint configuration.
+#
+# Deliberately narrow: the default set of linters is mostly noise on a project
+# whose tests already pin behaviour, and a lint job that fails on style teaches
+# people to ignore it. These four catch things tests cannot.
+run:
+  timeout: 5m
+
+linters:
+  disable-all: true
+  enable:
+    # Unused code: a function nobody calls is either a bug or dead weight.
+    - unused
+    # Real correctness issues the compiler misses (lost cancel, bad printf).
+    - govet
+    - ineffassign
+    - staticcheck
+
+issues:
+  exclude-rules:
+    # Tests deliberately exercise error paths with odd values.
+    - path: _test\.go
+      linters:
+        - unused
+  max-issues-per-linter: 0
+  max-same-issues: 0
