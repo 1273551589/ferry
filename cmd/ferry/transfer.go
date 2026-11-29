@@ -611,16 +611,33 @@ func newTrustCmd(g *globalFlags) *cobra.Command {
 // offer itself. Keeping one entry point means the CLI does not need a mode flag
 // that could disagree with what the sender actually sent.
 func receiveAny(conn core.Conn, dest string, conflict core.Conflict) (core.TreeResult, bool, error) {
-	// The two receivers differ only in how they interpret the manifest, and both
-	// read it themselves. Rather than peek and replay, the tree receiver is
-	// taught to handle a one-file manifest, which is exactly what a single-file
-	// send produces.
-	res, err := core.ReceiveTree(conn, dest, core.TreeConfig{
-		Conflict: conflict,
-		Config:   core.Config{},
-	})
+	return receiveAnyWithProgress(conn, dest, conflict, nil)
+}
+
+// receiveAnyWithProgress is receiveAny with a progress hook, which the daemon
+// uses and the one-shot receiver does not need.
+func receiveAnyWithProgress(conn core.Conn, dest string, conflict core.Conflict, onProgress func(done, total int64)) (core.TreeResult, bool, error) {
+	// Both receivers read the OFFER themselves, so the choice has to be made from
+	// a peeked frame that is then replayed. Doing it the other way — sending a
+	// one-file manifest through the tree receiver — loses resume, because only
+	// core.Receive implements it and resume is the whole point of keeping a part
+	// file across a dropped link.
+	peeked, inner, err := peekFirstFrame(conn)
 	if err != nil {
-		return res, false, err
+		// Nothing arrived, so there is no offer to inspect. Report the transport error
+		// rather than pushing it into a receiver that would wrap it.
+		return core.TreeResult{}, false, err
+	}
+	if isSingleFileOffer(peeked) {
+		res, rerr := core.Receive(inner, dest, core.Config{OnProgress: onProgress})
+		return core.TreeResult{Bytes: res.Bytes, Files: 1, Duration: res.Duration}, false, rerr
+	}
+	res, terr := core.ReceiveTree(inner, dest, core.TreeConfig{
+		Conflict: conflict,
+		Config:   core.Config{OnProgress: onProgress},
+	})
+	if terr != nil {
+		return res, true, terr
 	}
 	return res, true, nil
 }
@@ -804,4 +821,50 @@ func atoi(s string, fallback int) int {
 		n = n*10 + int(r-'0')
 	}
 	return n
+}
+
+// peekFirstFrame reads one frame and returns a connection that re-delivers it.
+//
+// The two receivers both start by consuming the OFFER, so the only way to pick
+// between them without teaching each one about the other is to read the offer
+// once and replay it.
+func peekFirstFrame(conn core.Conn) (proto.Frame, core.Conn, error) {
+	f, err := conn.Recv()
+	if err != nil {
+		return proto.Frame{}, conn, err
+	}
+	return f, &replayConn{first: &f, inner: conn}, nil
+}
+
+// replayConn replays one frame and then delegates.
+type replayConn struct {
+	first *proto.Frame
+	inner core.Conn
+}
+
+func (r *replayConn) Send(f proto.Frame) error { return r.inner.Send(f) }
+
+func (r *replayConn) Recv() (proto.Frame, error) {
+	if r.first != nil {
+		f := *r.first
+		r.first = nil
+		return f, nil
+	}
+	return r.inner.Recv()
+}
+
+func (r *replayConn) Close() error { return r.inner.Close() }
+
+// isSingleFileOffer reports whether an OFFER frame describes exactly one plain
+// file, which is what the single-file receiver (and its resume support) expects.
+func isSingleFileOffer(f proto.Frame) bool {
+	offer, ok := f.Payload.(proto.Offer)
+	if !ok || f.Type != proto.OfferType {
+		return false
+	}
+	if offer.TotalFiles != 1 || len(offer.Items) != 1 {
+		return false
+	}
+	// A directory carries the mode bit; a single file must not.
+	return offer.Items[0].Mode&uint32(os.ModeDir) == 0
 }

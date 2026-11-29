@@ -127,3 +127,68 @@ var bar = newProgress(..., info.Size(), ...)  // ← nil 解引用
 - **没测并发多文件**
 - Mac 端的接收端是我用 `&` 放到后台的，会随 shell 退出而死——不是产品问题，
   但说明**Mac 上也缺一个能常驻的方式**（launchd）
+
+---
+
+# 第二轮实机验证 · 2026-11-30 03:05-03:12
+
+第一轮（02:08）之后又补了 Noise IK、relay 部署、`ferry path` relay 探测，
+这一轮验证这些在真机上的表现。
+
+## relay 部署到 NAS
+
+```
+$ docker ps --filter name=ferry-relay
+Up 9 seconds (healthy)
+$ docker stats --no-stream ferry-relay
+ferry-relay: 6.02MiB / 300MiB (2.01%) CPU 0.00%
+```
+
+镜像 `FROM scratch` + 预编译静态二进制，构建 < 1 秒。详见 `deploy-nas-relay.md`。
+
+## 跨机器经 relay 传输（Noise 端到端加密）
+
+Mac → NAS，两端都通过 NAS 上的 relay：
+
+```
+$ ferry send xfer8.bin --relay 192.168.3.100:4435 --relay-token <tok>
+sent 8388608 bytes in 728ms (11.0 MiB/s)
+$ shasum -a 256 两端
+cb09d99b...  ✓ 一致
+```
+
+relay 转发 8,390,182 字节送出 8,388,608 字节的文件：**封装开销 0.22%**
+（Noise 握手 96 B + 每帧 4 B 长度 + 16 B AEAD tag）。
+
+## 跨机器断点续传
+
+```
+# 第一次：传 1 秒后强杀发送端
+$ timeout 1 ferry send rt32.bin --to 192.168.3.100:4434
+$ ls -l /tmp/rt-recv/
+-rw------- 19922944  rt32.bin.ferry-part        ← 19.9 MB / 32 MB
+
+# 第二次：续传
+rt32.bin [##############----------]  59%  19.0 MiB/32.0 MiB
+sent 33554432 bytes in 1.411s (22.7 MiB/s)
+✓ SHA-256 一致，part 文件已清理
+```
+
+**进度从 59% 起步**，不是从 0。
+
+## 这一轮抓到的真实缺陷
+
+### `listen` 用错了接收器，单文件没有续传（已修）
+
+`ferry listen` 直接调 `core.ReceiveTree`，而续传只在 `core.Receive` 里实现。
+后果：用 `listen` 接收单文件时，连接一断，**part 文件被丢弃**——
+恰恰是最需要续传的场景。
+
+症状很隐蔽：第一次中断后 `/tmp/rt-recv` 是空的，而 `journactl` 显示
+「传到 34% 才 failed」。两个事实对不上，说明 bytes 落了盘又没了。
+
+修复：`listen` 也走 `receiveAny`，它读一帧 OFFER 判断是单文件还是目录树，
+单文件交给带续传的 `core.Receive`，目录树才走 `ReceiveTree`。
+
+顺带发现 `receiveAny` 原本也只是转发到 `ReceiveTree`——一个看起来在分派、
+实际上没分派的函数。现在真的分派了。

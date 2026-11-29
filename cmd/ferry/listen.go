@@ -100,10 +100,12 @@ func newListenCmd(g *globalFlags) *cobra.Command {
 					}
 					continue
 				}
-				res, terr := core.ReceiveTree(sess.Conn, dest, core.TreeConfig{
-					Conflict: core.Conflict(conflictPolicy),
-					Config:   core.Config{OnProgress: progressHook(cmd, g)},
-				})
+				// receiveAny picks the single-file receiver (which supports resume) or
+				// the tree receiver from the offer itself. Calling ReceiveTree directly
+				// here used to mean a single file had no resume: the part file was
+				// discarded on a dropped link, which is exactly when it is needed.
+				res, _, terr := receiveAnyWithProgress(sess.Conn, dest,
+					core.Conflict(conflictPolicy), progressHook(cmd, g))
 				if terr != nil {
 					if !g.json {
 						fmt.Fprintf(cmd.ErrOrStderr(), "transfer failed: %v\n", terr)
