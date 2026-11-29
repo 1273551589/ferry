@@ -3,6 +3,7 @@ package core
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -63,14 +64,18 @@ func TestBuildManifest(t *testing.T) {
 		t.Fatalf("total %d != sum %d", total, sum)
 	}
 	// Every path must be relative and start with the directory's own base name.
+	//
+	// Compared by splitting on the platform separator: the manifest uses
+	// filepath semantics, so a literal "payload/" is a Unix-only assertion. The
+	// previous version also sliced the string before checking its length, which
+	// would panic on a short path rather than report it.
 	for _, it := range items {
 		if filepath.IsAbs(it.RelPath) {
 			t.Fatalf("absolute path in manifest: %q", it.RelPath)
 		}
-		if len(it.RelPath) < 7 || it.RelPath[:8] != "payload/" {
-			if it.RelPath != "payload" {
-				t.Fatalf("path %q is not under the base name", it.RelPath)
-			}
+		parts := strings.Split(it.RelPath, string(filepath.Separator))
+		if len(parts) == 0 || parts[0] != "payload" {
+			t.Fatalf("path %q is not under the base name", it.RelPath)
 		}
 	}
 }

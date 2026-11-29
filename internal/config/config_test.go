@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -315,16 +316,24 @@ func TestRedactedLeavesEmptyToken(t *testing.T) {
 }
 
 func TestStateDir(t *testing.T) {
-	t.Setenv("XDG_DATA_HOME", "/custom/data")
-	if got := StateDir(); got != "/custom/data/ferry" {
-		t.Fatalf("got %q", got)
+	// The expectation is built with filepath.Join rather than written as a
+	// literal: the function under test joins segments with the platform's
+	// separator, and asserting "/custom/data/ferry" made this test a Unix-only
+	// test that happened to live in a cross-platform file.
+	root := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", root)
+	want := filepath.Join(root, "ferry")
+	if got := StateDir(); got != want {
+		t.Fatalf("got %q, want %q", got, want)
 	}
 }
 
 func TestDefaultPath(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", "/custom/conf")
-	if got := DefaultPath(); got != "/custom/conf/ferry/config.toml" {
-		t.Fatalf("got %q", got)
+	root := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", root)
+	want := filepath.Join(root, "ferry", "config.toml")
+	if got := DefaultPath(); got != want {
+		t.Fatalf("got %q, want %q", got, want)
 	}
 }
 
@@ -529,6 +538,11 @@ func TestJSONKeysMatchTOML(t *testing.T) {
 // A config file that exists but cannot be read is a permission error, not a
 // silent fallback to defaults.
 func TestLoadUnreadableFile(t *testing.T) {
+	// Unix file modes are advisory on Windows: chmod 000 leaves the file
+	// readable, and Go's own os.Chmod there only toggles the read-only bit.
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes are not enforced on Windows")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root can read anything")
 	}

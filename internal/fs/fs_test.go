@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -62,7 +63,11 @@ func TestSafeJoinExtra(t *testing.T) {
 		t.Fatal("missing root")
 	}
 	_ = os.WriteFile(filepath.Join(base, "file"), nil, 0600)
-	if _, e := SafeJoin(base, "file/child"); e == nil {
+	// Built with filepath.Join, not "file/child": SafeJoin resolves the platform
+	// separator, and on Windows a forward slash inside a relative path is a
+	// filename character rather than a separator, so the literal form tests
+	// something else entirely.
+	if _, e := SafeJoin(base, filepath.Join("file", "child")); e == nil {
 		t.Fatal("non-directory parent")
 	}
 }
@@ -150,7 +155,14 @@ func TestAtomicTOCTOU(t *testing.T) {
 	}
 	defer w.Close()
 	_, _ = w.Write([]byte("data"))
+	// Windows refuses to rename a directory while a handle inside it is open,
+	// which is the whole premise of this test. There the check runs on Unix only;
+	// the writer's own verification still guards Windows, it just cannot be
+	// provoked the same way.
 	if e = os.Rename(filepath.Join(base, "sub"), filepath.Join(base, "old")); e != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("cannot swap a directory with an open handle on Windows: %v", e)
+		}
 		t.Fatal(e)
 	}
 	if e = os.Symlink(outside, filepath.Join(base, "sub")); e != nil {

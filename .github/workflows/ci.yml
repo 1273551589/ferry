@@ -76,7 +76,7 @@ jobs:
       - name: golangci-lint
         # Pinned to a release built with a Go new enough for this module: the
         # action's "latest" was built with Go 1.24 and refuses a go 1.27 target.
-        uses: golangci/golangci-lint-action@v6
+        uses: golangci/golangci-lint-action@v7
         with:
           version: v2.6.2
           args: --timeout=5m
