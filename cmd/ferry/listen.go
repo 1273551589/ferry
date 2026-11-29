@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -14,6 +15,7 @@ import (
 	"github.com/sleep/ferry/internal/discovery"
 	"github.com/sleep/ferry/internal/errs"
 	"github.com/sleep/ferry/internal/fs"
+	"github.com/sleep/ferry/internal/store"
 	"github.com/sleep/ferry/internal/transport"
 )
 
@@ -115,6 +117,7 @@ func newListenCmd(g *globalFlags) *cobra.Command {
 					continue
 				}
 				count++
+				recordTree("recv", sess.Peer, res)
 				if g.json {
 					_ = json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{
 						"files": res.Files, "dirs": res.Dirs, "bytes": res.Bytes,
@@ -152,24 +155,79 @@ func progressHook(cmd *cobra.Command, g *globalFlags) func(done, total int64) {
 	}
 }
 
-// newHistoryCmd prints the sessions the store remembers.
+// newHistoryCmd prints the recent transfers recorded in the state database.
 func newHistoryCmd(g *globalFlags) *cobra.Command {
-	return &cobra.Command{
+	var (
+		limit int
+		prune time.Duration
+	)
+	cmd := &cobra.Command{
 		Use:   "history",
-		Short: "List recorded transfer sessions",
+		Short: "List recent transfers",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := g.resolve()
+			if _, err := g.resolve(); err != nil {
+				return err
+			}
+			h, err := openHistory()
 			if err != nil {
 				return err
 			}
-			// The store is only written by future steps; be explicit about that
-			// rather than printing an empty list as if it meant "nothing happened".
-			fmt.Fprintln(cmd.OutOrStdout(),
-				"session history is not recorded yet: the SQLite store is implemented (internal/store) "+
-					"but no transfer writes to it. Tracked for the resume work in docs/acceptance/phase-6-resume.md.")
-			_ = cfg
+			if prune > 0 {
+				n, perr := h.Prune(prune)
+				if perr != nil {
+					return perr
+				}
+				if !g.json {
+					fmt.Fprintf(cmd.ErrOrStderr(), "pruned %d session(s) older than %s\n", n, prune)
+				}
+			}
+			list, err := h.Recent(limit)
+			if err != nil {
+				return err
+			}
+			if g.json {
+				out := make([]map[string]any, 0, len(list))
+				for _, e := range list {
+					out = append(out, map[string]any{
+						"session": e.SessionID, "role": e.Role, "peer": e.PeerID,
+						"state": e.State, "bytes": e.Bytes, "files": e.FileCount,
+						"at": e.CreatedAt.Format(time.RFC3339),
+					})
+				}
+				enc := json.NewEncoder(cmd.OutOrStdout())
+				enc.SetIndent("", "  ")
+				return enc.Encode(out)
+			}
+			if len(list) == 0 {
+				fmt.Fprintln(cmd.OutOrStdout(), "no transfers recorded yet")
+				return nil
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "%-18s %-5s %-18s %-10s %10s %5s  %s\n",
+				"SESSION", "DIR", "PEER", "STATE", "BYTES", "FILES", "WHEN")
+			for _, e := range list {
+				fmt.Fprintf(cmd.OutOrStdout(), "%-18s %-5s %-18s %-10s %10d %5d  %s\n",
+					e.SessionID[:16], e.Role, e.PeerID, e.State, e.Bytes, e.FileCount,
+					e.CreatedAt.Format("2006-01-02 15:04"))
+			}
 			return nil
 		},
 	}
+	cmd.Flags().IntVar(&limit, "limit", 20, "how many transfers to show")
+	cmd.Flags().DurationVar(&prune, "prune", 0, "delete records older than this first")
+	return cmd
+}
+
+// openHistory opens the state database for recording. A failure here is not fatal
+// to a transfer: the file matters more than the memory of it.
+func openHistory() (*store.History, error) {
+	dir := config.StateDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, errs.ErrPerm.Wrap(err)
+	}
+	s, err := store.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		return nil, err
+	}
+	return store.NewHistory(s), nil
 }

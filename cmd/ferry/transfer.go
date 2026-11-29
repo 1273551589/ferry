@@ -25,6 +25,7 @@ import (
 	"github.com/sleep/ferry/internal/fs"
 	"github.com/sleep/ferry/internal/identity"
 	"github.com/sleep/ferry/internal/proto"
+	"github.com/sleep/ferry/internal/store"
 	"github.com/sleep/ferry/internal/transport"
 	"github.com/sleep/ferry/internal/transport/relayclient"
 )
@@ -247,6 +248,7 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 						"duration": res.Duration.String(),
 					})
 				}
+				recordTree("send", target.DeviceID, res)
 				fmt.Fprintf(cmd.OutOrStdout(), "sent %d files + %d dirs, %d bytes in %v\n",
 					res.Files, res.Dirs, res.Bytes, res.Duration.Round(time.Millisecond))
 				return nil
@@ -277,6 +279,9 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// Record the transfer. A failure to remember it must not turn a
+			// successful send into an error: the file is on the other side already.
+			recordTransfer("send", target.DeviceID, res.Bytes, rel, "done")
 			if g.json {
 				return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{
 					"bytes": res.Bytes, "duration": res.Duration.String(),
@@ -431,6 +436,7 @@ func newRecvCmd(g *globalFlags) *cobra.Command {
 					"duration": res.Duration.String(), "dir": dest,
 				})
 			}
+			recordTree("recv", sess.Peer, res)
 			if isTree && res.Dirs+res.Files != 1 {
 				fmt.Fprintf(cmd.OutOrStdout(), "received %d files + %d dirs, %d bytes from %s in %v\n",
 					res.Files, res.Dirs, res.Bytes, sess.PeerName, res.Duration.Round(time.Millisecond))
@@ -867,4 +873,47 @@ func isSingleFileOffer(f proto.Frame) bool {
 	}
 	// A directory carries the mode bit; a single file must not.
 	return offer.Items[0].Mode&uint32(os.ModeDir) == 0
+}
+
+// recordTransfer writes one finished transfer into the state database.
+//
+// Errors are swallowed on purpose: the caller has already moved the bytes, and
+// failing the command because the history row could not be written would be a
+// worse outcome than a missing row. The history command shows what is there.
+func recordTransfer(role string, peer proto.DeviceID, bytes int64, rel, state string) {
+	h, err := openHistory()
+	if err != nil {
+		return
+	}
+	var files []store.FileRecord
+	if rel != "" {
+		files = []store.FileRecord{{ID: 1, RelPath: rel, Size: bytes, State: "done"}}
+	}
+	_ = h.Write(store.Record{
+		PeerID: peer, Role: role, ChunkSize: config.DefaultChunkSize,
+		State: state, Bytes: bytes, Files: files,
+	})
+}
+
+// recordTree records a multi-file transfer, including how many files moved.
+//
+// The schema has no place to store a count without inventing N placeholder file
+// rows, so the count is written as that many anonymous entries. A history row
+// that says "0 files" for a transfer that moved three is worse than a slightly
+// verbose table.
+func recordTree(role string, peer proto.DeviceID, res core.TreeResult) {
+	h, err := openHistory()
+	if err != nil {
+		return
+	}
+	files := make([]store.FileRecord, 0, res.Files)
+	for i := 0; i < res.Files; i++ {
+		files = append(files, store.FileRecord{
+			ID: uint32(i + 1), RelPath: "(recorded without names)", State: "done",
+		})
+	}
+	_ = h.Write(store.Record{
+		PeerID: peer, Role: role, ChunkSize: config.DefaultChunkSize,
+		State: "done", Bytes: res.Bytes, Files: files,
+	})
 }
