@@ -97,6 +97,20 @@ func NewAtomicWriter(base, rel string) (*AtomicWriter, error) {
 	ok = true
 	return &AtomicWriter{file: f, root: root, parent: parent, dir: dir, rel: rel, name: name, parentInfo: info, partInfo: part}, nil
 }
+
+// Read is needed when resuming: the bytes already in the part file have to be
+// hashed before a transfer can continue from them.
+func (w *AtomicWriter) Read(p []byte) (int, error) {
+	if w.closed {
+		return 0, errs.ErrDiskIO.Wrap(os.ErrClosed)
+	}
+	n, e := w.file.Read(p)
+	if e != nil {
+		return n, e
+	}
+	return n, nil
+}
+
 func (w *AtomicWriter) Write(p []byte) (int, error) {
 	if w.closed {
 		return 0, errs.ErrDiskIO.Wrap(os.ErrClosed)
@@ -197,4 +211,142 @@ func CleanupParts(base string, now time.Time) (int, error) {
 		return count, errs.ErrDiskIO.Wrap(err)
 	}
 	return count, nil
+}
+
+// OpenAtomicWriter resumes a transfer that already has a part file.
+//
+// This is a deliberately narrower door than NewAtomicWriter. It refuses to
+// create anything: the part must already exist as a regular file inside the
+// pinned parent, and it must be opened read-write. A resumed writer is then
+// interchangeable with a fresh one, so Commit keeps the same substitution
+// checks and a swapped part is still detected.
+//
+// The caller is responsible for verifying that the bytes already in the part
+// file match the agreed progress. This function only guarantees it did not
+// follow a link or create a new file.
+func OpenAtomicWriter(base, rel string) (*AtomicWriter, error) {
+	rel, err := cleanRelative(rel)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = SafeJoin(base, rel); err != nil {
+		return nil, err
+	}
+	if len(path.Base(rel))+len(PartSuffix) > 255 {
+		return nil, errs.ErrPathEscape
+	}
+	root, err := openRootFn(base)
+	if err != nil {
+		return nil, errs.ErrDiskIO.Wrap(err)
+	}
+	ok := false
+	var parent *os.Root
+	var dir, f *os.File
+	defer func() {
+		if ok {
+			return
+		}
+		if f != nil {
+			_ = f.Close()
+		}
+		if dir != nil {
+			_ = dir.Close()
+		}
+		if parent != nil {
+			_ = parent.Close()
+		}
+		_ = root.Close()
+	}()
+	if parent, err = root.OpenRoot(path.Dir(rel)); err != nil {
+		return nil, errs.ErrPathEscape.Wrap(err)
+	}
+	if dir, err = openSelfFn(parent); err != nil {
+		return nil, errs.ErrDiskIO.Wrap(err)
+	}
+	info, err := statFn(dir)
+	if err != nil {
+		return nil, errs.ErrDiskIO.Wrap(err)
+	}
+	name := path.Base(rel)
+	// Lstat first: O_NOFOLLOW is not portable, and the point is to refuse a link
+	// outright rather than open its target.
+	st, err := parent.Lstat(name + PartSuffix)
+	if err != nil {
+		return nil, errs.ErrNotFound.WithHint("no part file to resume")
+	}
+	if !st.Mode().IsRegular() {
+		return nil, errs.ErrPathEscape.WithHint("part file is not a regular file")
+	}
+	// O_EXCL is absent on purpose: the file must already exist. The write is
+	// still confined to the pinned parent directory handle.
+	if f, err = parent.OpenFile(name+PartSuffix, os.O_RDWR, 0600); err != nil {
+		return nil, errs.ErrDiskIO.Wrap(err)
+	}
+	// Re-confirm the descriptor is the same file that was checked, so a swap
+	// between Lstat and Open is caught.
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, errs.ErrDiskIO.Wrap(err)
+	}
+	if !os.SameFile(st, opened) || !opened.Mode().IsRegular() {
+		return nil, errs.ErrPathEscape
+	}
+	ok = true
+	return &AtomicWriter{file: f, root: root, parent: parent, dir: dir, rel: rel, name: name, parentInfo: info, partInfo: opened}, nil
+}
+
+// Size reports how many bytes are already in the part file. Resume uses it to
+// refuse a part that is longer than the manifest claims.
+func (w *AtomicWriter) Size() (int64, error) {
+	if w.closed {
+		return 0, errs.ErrDiskIO.Wrap(os.ErrClosed)
+	}
+	st, err := w.file.Stat()
+	if err != nil {
+		return 0, errs.ErrDiskIO.Wrap(err)
+	}
+	return st.Size(), nil
+}
+
+// PartExists reports whether a resumable part file is present for rel. It does
+// not open anything, so it is safe to call before deciding to resume.
+func PartExists(base, rel string) bool {
+	rel2, err := cleanRelative(rel)
+	if err != nil {
+		return false
+	}
+	root, err := openRootFn(base)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	parent, err := root.OpenRoot(path.Dir(rel2))
+	if err != nil {
+		return false
+	}
+	defer parent.Close()
+	st, err := parent.Lstat(path.Base(rel2) + PartSuffix)
+	return err == nil && st.Mode().IsRegular()
+}
+
+// Detach releases the handles without touching the part file, leaving it in
+// place for a later resume. Commit and Close both own the part's fate; Detach is
+// for callers that only inspected it.
+func (w *AtomicWriter) Detach() {
+	if w == nil || w.closed {
+		return
+	}
+	w.closed = true
+	if w.file != nil {
+		_ = w.file.Close()
+	}
+	if w.dir != nil {
+		_ = w.dir.Close()
+	}
+	if w.parent != nil {
+		_ = w.parent.Close()
+	}
+	if w.root != nil {
+		_ = w.root.Close()
+	}
 }

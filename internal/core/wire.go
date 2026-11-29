@@ -69,18 +69,25 @@ func writeFrame(w io.Writer, f proto.Frame) error {
 // pipeConn is one end of an in-memory full-duplex connection. Frames travel
 // through a buffered channel, so a slow reader applies real backpressure
 // instead of letting memory grow.
+//
+// Both ends share one shutdown channel: closing either side is a connection
+// failure for both, exactly as a dropped link behaves. A per-end channel would
+// leave the peer blocked in Recv forever, which is the shape of a hang rather
+// than a disconnect.
 type pipeConn struct {
 	out    chan proto.Frame
 	in     chan proto.Frame
 	closed chan struct{}
-	once   sync.Once
+	once   *sync.Once
 }
 
 func newPipePair(depth int) (*pipeConn, *pipeConn) {
 	a2b := make(chan proto.Frame, depth)
 	b2a := make(chan proto.Frame, depth)
-	a := &pipeConn{out: a2b, in: b2a, closed: make(chan struct{})}
-	b := &pipeConn{out: b2a, in: a2b, closed: make(chan struct{})}
+	shutdown := make(chan struct{})
+	once := new(sync.Once)
+	a := &pipeConn{out: a2b, in: b2a, closed: shutdown, once: once}
+	b := &pipeConn{out: b2a, in: a2b, closed: shutdown, once: once}
 	return a, b
 }
 
@@ -100,6 +107,14 @@ func (c *pipeConn) Send(f proto.Frame) error {
 			return err
 		}
 		f = decoded
+	}
+	// Check the shutdown signal first: when a frame is still buffered and the
+	// connection is also closed, sending must report the closure rather than
+	// silently succeeding into a queue nobody will drain.
+	select {
+	case <-c.closed:
+		return errs.ErrTimeout.Wrap(errors.New("connection closed"))
+	default:
 	}
 	select {
 	case c.out <- f:

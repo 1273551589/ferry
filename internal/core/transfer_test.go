@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/sleep/ferry/internal/errs"
+	"github.com/sleep/ferry/internal/fs"
 	"github.com/sleep/ferry/internal/proto"
 	"github.com/zeebo/blake3"
 )
@@ -450,15 +451,20 @@ func TestReadFrameErrors(t *testing.T) {
 	}
 }
 
-// A peer that closes mid-frame must produce an error, not a hang.
+// Closing either end is a connection failure for both, the way a dropped link
+// behaves. A per-end close that left the peer blocked in Recv would present as
+// a hang instead of a disconnect.
 func TestRecvAfterClose(t *testing.T) {
 	a, b := Loopback(1)
 	_ = b.Close()
 	if _, err := b.Recv(); err == nil {
 		t.Fatal("recv on a closed conn succeeded")
 	}
-	if err := a.Send(proto.Frame{Type: proto.PingType, Payload: proto.Ping{Nonce: 1}}); err != nil {
-		t.Fatalf("send before peer close should still work: %v", err)
+	if _, err := a.Recv(); err == nil {
+		t.Fatal("recv after the peer closed succeeded")
+	}
+	if err := a.Send(proto.Frame{Type: proto.PingType, Payload: proto.Ping{Nonce: 1}}); err == nil {
+		t.Fatal("send after the peer closed succeeded")
 	}
 	_ = a.Close()
 	if err := a.Send(proto.Frame{Type: proto.PingType, Payload: proto.Ping{Nonce: 2}}); err == nil {
@@ -562,5 +568,233 @@ func TestZeroByteThroughput(t *testing.T) {
 	sendRes, _ := runTransfer(t, src, dstDir, "z.bin", Config{})
 	if sendRes.Throughput != 0 {
 		t.Fatalf("throughput %v", sendRes.Throughput)
+	}
+}
+
+// A transfer interrupted halfway must resume from the bytes already on disk
+// instead of starting over. The interruption is a broken connection, not a user
+// cancel: a cancel means "discard this", a broken link means "try again".
+func TestResumeHalfway(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src", "resume.bin")
+	const size = 48 << 20
+	writeFile(t, src, size)
+	dstDir := filepath.Join(dir, "recv")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// First attempt: tear the connection down once a third has landed.
+	sc, rc := Loopback(0)
+	var interrupts sync.Once
+	cfgA := Config{ChunkSize: 1 << 20, Window: 4 << 20}
+	cfgB := Config{ChunkSize: 1 << 20, Window: 4 << 20, OnProgress: func(done, _ int64) {
+		if done > 8<<20 {
+			interrupts.Do(func() {
+				// Closing the receiver's side looks exactly like a dropped link
+				// to the sender, and leaves the part file in place.
+				_ = rc.Close()
+			})
+		}
+	}}
+	_, _, errA, _ := RunPairConfig(sc, rc, Manifest{Path: src, RelPath: "resume.bin"}, dstDir, cfgA, cfgB)
+	sc.Close()
+	if errA == nil {
+		t.Fatal("first attempt did not fail")
+	}
+
+	// The interrupted attempt must leave a part file behind: that is the state a
+	// resume depends on.
+	if !fs.PartExists(dstDir, "resume.bin") {
+		t.Fatal("no part file to resume from")
+	}
+	partSize := partLength(t, dstDir, "resume.bin")
+	if partSize == 0 || partSize >= size {
+		t.Fatalf("part file is %d bytes, expected a partial file", partSize)
+	}
+
+	// Second attempt: a fresh pair, same destination.
+	var lastProgress int64
+	cfgC := Config{ChunkSize: 1 << 20, Window: 4 << 20, OnProgress: func(done, _ int64) { lastProgress = done }}
+	cfgD := Config{ChunkSize: 1 << 20, Window: 4 << 20}
+	sc2, rc2 := Loopback(0)
+	defer sc2.Close()
+	defer rc2.Close()
+	_, _, errB, errRecv := RunPairConfig(sc2, rc2, Manifest{Path: src, RelPath: "resume.bin"}, dstDir, cfgC, cfgD)
+	if errB != nil {
+		t.Fatalf("resume send: %v", errB)
+	}
+	if errRecv != nil {
+		t.Fatalf("resume receive: %v", errRecv)
+	}
+	if lastProgress != int64(size) {
+		t.Fatalf("final progress %d, want %d", lastProgress, size)
+	}
+	resent := int64(size) - partSize
+	if resent <= 0 || resent >= size {
+		t.Fatalf("resent %d of %d bytes", resent, size)
+	}
+	t.Logf("part was %d bytes; resumed attempt re-sent %d of %d (saved %.0f%%)",
+		partSize, resent, size, float64(partSize)/float64(size)*100)
+	assertContentEqual(t, src, filepath.Join(dstDir, "resume.bin"))
+	if _, err := os.Stat(filepath.Join(dstDir, "resume.bin.ferry-part")); !os.IsNotExist(err) {
+		t.Fatal("part file survived a completed resume")
+	}
+}
+
+// A user cancel must discard the part: the user said stop, not "try later".
+func TestCancelDiscardsPart(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src", "c.bin")
+	writeFile(t, src, 8<<20)
+	dstDir := filepath.Join(dir, "recv")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cancel := make(chan struct{})
+	var once sync.Once
+	cfgA := Config{ChunkSize: 1 << 20, Window: 4 << 20, Cancel: cancel}
+	cfgB := Config{ChunkSize: 1 << 20, Window: 4 << 20, Cancel: cancel, OnProgress: func(done, _ int64) {
+		if done > 2<<20 {
+			once.Do(func() { close(cancel) })
+		}
+	}}
+	sc, rc := Loopback(0)
+	_, _, _, _ = RunPairConfig(sc, rc, Manifest{Path: src, RelPath: "c.bin"}, dstDir, cfgA, cfgB)
+	sc.Close()
+	rc.Close()
+	if fs.PartExists(dstDir, "c.bin") {
+		t.Fatal("a cancelled transfer left a part file behind")
+	}
+}
+
+// partLength reports the current size of a part file.
+func partLength(t *testing.T, dstDir, rel string) int64 {
+	t.Helper()
+	st, err := os.Stat(filepath.Join(dstDir, rel+".ferry-part"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.Size()
+}
+
+// A part file whose content does not match the source must not be published.
+//
+// The part is built deterministically here rather than by interrupting a real
+// transfer, so the corruption under test is exactly the corruption applied: a
+// middle chunk replaced, length unchanged.
+func TestResumeRejectsTamperedPart(t *testing.T) {
+	dir := t.TempDir()
+	dstDir := filepath.Join(dir, "recv")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const size = 8 << 20
+	const chunk = 1 << 20
+	data := make([]byte, size)
+	if _, err := rand.Read(data); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "src", "t.bin")
+	if err := os.MkdirAll(filepath.Dir(src), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A genuine part: the first three chunks of the real file.
+	if err := os.WriteFile(filepath.Join(dstDir, "t.bin.ferry-part"), append([]byte(nil), data[:3*chunk]...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt the middle of what is already there, leaving the length intact.
+	f, err := os.OpenFile(filepath.Join(dstDir, "t.bin.ferry-part"), os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("CORRUPT!"), chunk+128); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	sc, rc := Loopback(0)
+	defer sc.Close()
+	defer rc.Close()
+	_, _, sendErr, recvErr := RunPairConfig(sc, rc, Manifest{Path: src, RelPath: "t.bin"}, dstDir,
+		Config{ChunkSize: chunk, Window: 4 << 20}, Config{ChunkSize: chunk, Window: 4 << 20})
+	if sendErr == nil && recvErr == nil {
+		t.Fatal("resumed onto a corrupted part without complaint")
+	}
+	if _, statErr := os.Stat(filepath.Join(dstDir, "t.bin")); !os.IsNotExist(statErr) {
+		t.Fatal("published a file built on corrupt data")
+	}
+	t.Logf("rejected tampered part: send=%v recv=%v", sendErr, recvErr)
+}
+
+// A part file longer than the target must be discarded, not appended to.
+func TestResumeRejectsOversizePart(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src", "o.bin")
+	writeFile(t, src, 1024)
+	dstDir := filepath.Join(dir, "recv")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A stale part from an unrelated, larger transfer.
+	if err := os.WriteFile(filepath.Join(dstDir, "o.bin.ferry-part"), make([]byte, 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sc, rc := Loopback(0)
+	defer sc.Close()
+	defer rc.Close()
+	_, _, sendErr, recvErr := RunPairConfig(sc, rc, Manifest{Path: src, RelPath: "o.bin"}, dstDir,
+		Config{ChunkSize: 1024}, Config{ChunkSize: 1024})
+	if sendErr != nil || recvErr != nil {
+		t.Fatalf("send=%v recv=%v", sendErr, recvErr)
+	}
+	assertContentEqual(t, src, filepath.Join(dstDir, "o.bin"))
+}
+
+// discoverResume must refuse to build on a part that is not a regular file.
+func TestResumeRefusesSymlinkedPart(t *testing.T) {
+	dir := t.TempDir()
+	dstDir := filepath.Join(dir, "recv")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(dir, "outside")
+	if err := os.WriteFile(outside, make([]byte, 1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dstDir, "s.bin.ferry-part")); err != nil {
+		t.Fatal(err)
+	}
+	item := proto.FileItem{FileID: 1, RelPath: "s.bin", Size: 1 << 20}
+	if r := discoverResume(dstDir, item, 1024); r.Resumable() {
+		t.Fatalf("resumed from a symlink: %+v", r)
+	}
+}
+
+// readResumeState must treat a non-contiguous bitmap as "nothing to resume"
+// rather than skipping over a hole.
+func TestResumeStateHoleNotTrusted(t *testing.T) {
+	sc, rc := Loopback(4)
+	defer sc.Close()
+	defer rc.Close()
+	sid := proto.SessionID{7}
+	go func() {
+		// Chunk 0 present, chunk 1 missing, chunk 2 present: a hole.
+		_ = rc.Send(proto.Frame{Type: proto.ResumeStateType, Payload: proto.ResumeState{
+			SessionID: sid,
+			PerFile: []proto.FileState{{FileID: 1, Bitmap: proto.Bitmap{
+				Base: 0, Words: []uint64{0b101},
+			}}},
+		}})
+	}()
+	got, err := readResumeState(sc, sid, 1024, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 1024 {
+		t.Fatalf("expected to resume after the contiguous prefix (1024), got %d", got)
 	}
 }

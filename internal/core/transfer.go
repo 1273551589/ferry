@@ -184,12 +184,19 @@ func Send(conn Conn, m Manifest, cfg Config) (Result, error) {
 	}
 
 	total := info.Size()
+	// A receiver that already has part of the file announces it before any chunk
+	// arrives, so the sender can start at the right offset instead of re-sending
+	// bytes that are already on disk.
+	startAt, err := readResumeState(conn, sid, chunkSize, total)
+	if err != nil {
+		return Result{}, err
+	}
 	// One channel carries whatever the ACK reader sees that is not an ACK, so the
 	// connection always has exactly one consumer.
 	deferred := make(chan proto.Frame, 4)
 
 	errCh := make(chan error, 1)
-	if err := sendChunks(conn, sid, m.Path, chunkSize, total, deferred, errCh, cfg); err != nil {
+	if err := sendChunks(conn, sid, m.Path, chunkSize, total, startAt, deferred, errCh, cfg); err != nil {
 		return Result{}, err
 	}
 	if err := conn.Send(proto.Frame{Type: proto.FileEndType, Payload: proto.FileEnd{
@@ -247,7 +254,7 @@ func rejectReason(r uint8) string {
 // goroutine produces frames and one consumes them over a bounded channel, so
 // the producer blocks on backpressure instead of growing a buffer, and the
 // connection sees exactly one sender and one receiver at all times.
-func sendChunks(conn Conn, sid proto.SessionID, path string, chunkSize uint32, total int64, deferred chan<- proto.Frame, readerErr chan error, cfg Config) error {
+func sendChunks(conn Conn, sid proto.SessionID, path string, chunkSize uint32, total, startAt int64, deferred chan<- proto.Frame, readerErr chan error, cfg Config) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return errs.ErrNotFound.Wrap(err)
@@ -326,9 +333,21 @@ func sendChunks(conn Conn, sid proto.SessionID, path string, chunkSize uint32, t
 	}()
 
 	produce := func() error {
+		if startAt > 0 {
+			if _, err := f.Seek(startAt, io.SeekStart); err != nil {
+				return errs.ErrDiskIO.Wrap(err)
+			}
+			if cfg.OnProgress != nil {
+				// The bytes already on disk count as progress from the user's
+				// point of view; reporting zero would look like a stall.
+				cfg.OnProgress(startAt, total)
+			}
+		}
 		buf := make([]byte, chunkSize)
-		var index uint32
-		var sent int64
+		// Chunk indices continue from where the previous attempt stopped, so the
+		// receiver's bitmap stays consistent across restarts.
+		index := uint32(startAt / int64(chunkSize))
+		sent := startAt
 		for {
 			n, rerr := io.ReadFull(f, buf)
 			if rerr == io.EOF {
@@ -456,23 +475,90 @@ func Receive(conn Conn, dstDir string, cfg Config) (Result, error) {
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return Result{}, errs.ErrPerm.Wrap(err)
 	}
-	// AtomicWriter itself re-validates and pins the parent, so this handle is
-	// not a capability that can be raced.
-	w, err := fs.NewAtomicWriter(dstDir, item.RelPath)
+	// The offered chunk size governs the resume arithmetic; a zero offer means
+	// the sender used the default.
+	chunkSize := cfg.chunkSize()
+	if offer.ChunkSize != 0 {
+		chunkSize = offer.ChunkSize
+	}
+	// Decide whether this is a resume BEFORE creating a writer: NewAtomicWriter
+	// uses O_EXCL and would fail on the part file an interrupted transfer left
+	// behind, which is exactly the case resume exists for.
+	resume := discoverResume(dstDir, item, chunkSize)
+	var w *fs.AtomicWriter
+	if resume.Resumable() {
+		w, err = fs.OpenAtomicWriter(dstDir, item.RelPath)
+	} else {
+		if fs.PartExists(dstDir, item.RelPath) {
+			// A part exists but cannot be resumed (wrong length, unreadable). It
+			// has to go, or the exclusive create below fails and the peer waits
+			// forever for a reply it will never get.
+			if fw, ferr := fs.OpenAtomicWriter(dstDir, item.RelPath); ferr == nil {
+				_ = fw.Close()
+			}
+		}
+		w, err = fs.NewAtomicWriter(dstDir, item.RelPath)
+	}
 	if err != nil {
+		// Tell the sender before giving up: a silent return leaves it blocked
+		// waiting for RESUME_STATE.
+		_ = conn.Send(proto.Frame{Type: proto.ErrorType, Payload: proto.Error{
+			Code: errs.CodeOf(err), Msg: "cannot open destination", Retryable: false,
+		}})
 		return Result{}, err
 	}
 	done := false
+	// keepPart decides whether a failed transfer leaves its bytes behind. A user
+	// cancel means "stop, I do not want this"; an interrupted connection means
+	// "try again later", and resuming is the whole point of keeping the part.
+	keepPart := false
 	defer func() {
-		if !done {
-			_ = w.Close()
+		if done {
+			return
 		}
+		if keepPart {
+			w.Detach()
+			return
+		}
+		_ = w.Close()
 	}()
 
 	var token [32]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return Result{}, errs.ErrInternal.Wrap(err)
 	}
+	// Running state is declared before the resume decision because a resumed
+	// transfer starts with bytes already on disk.
+	whole := blake3.New()
+	words := make([]uint64, 1)
+	sinceAck := 0
+	ackedBytes := int64(0)
+	var received int64
+	highest := int64(0)
+	// A resumed file already has bytes in it: the writer starts at the end, the
+	// bitmap starts with the chunks that are present, and the running whole-file
+	// hash covers what is already on disk.
+	if resume.Resumable() {
+		if _, err := w.Seek(resume.Bytes, io.SeekStart); err != nil {
+			return Result{}, errs.ErrDiskIO.Wrap(err)
+		}
+		received = resume.Bytes
+		highest = resume.Bytes
+		n := int((resume.Bytes + int64(chunkSize) - 1) / int64(chunkSize))
+		if n > 0 {
+			words = make([]uint64, (n+63)/64)
+			for i := 0; i < n; i++ {
+				words[i/64] |= 1 << (uint(i) % 64)
+			}
+		}
+		if err := hashExisting(w, resume.Bytes, chunkSize, whole); err != nil {
+			return Result{}, err
+		}
+		if _, err := w.Seek(resume.Bytes, io.SeekStart); err != nil {
+			return Result{}, errs.ErrDiskIO.Wrap(err)
+		}
+	}
+
 	if err := conn.Send(proto.Frame{Type: proto.AcceptType, Payload: proto.Accept{
 		SessionID:   offer.SessionID,
 		ResumeToken: token,
@@ -480,21 +566,20 @@ func Receive(conn Conn, dstDir string, cfg Config) (Result, error) {
 	}}); err != nil {
 		return Result{}, err
 	}
+	// Tell the sender exactly which chunks are already present. An empty bitmap
+	// means "start from zero", which is also what a fresh transfer sends.
+	if err := conn.Send(resumeStateFrame(offer.SessionID, item.FileID, resume.Bytes, chunkSize)); err != nil {
+		return Result{}, err
+	}
 
 	// The offer names the chunk size the sender used; it only affects the size
 	// hint for resume, since chunks carry their own length.
-	whole := blake3.New()
-	words := make([]uint64, 1)
-	sinceAck := 0
-	ackedBytes := int64(0)
 	// Trigger an ACK after half a window of new bytes so the sender's window
 	// never fills completely while it waits for us.
 	ackBytes := cfg.window() / 2
 	if ackBytes < int64(cfg.chunkSize()) {
 		ackBytes = int64(cfg.chunkSize())
 	}
-	var received int64
-	highest := int64(0)
 	flush := func() error {
 		if sinceAck == 0 {
 			return nil
@@ -519,6 +604,17 @@ func Receive(conn Conn, dstDir string, cfg Config) (Result, error) {
 		}
 		f, err := conn.Recv()
 		if err != nil {
+			if cfg.Cancel != nil {
+				select {
+				case <-cfg.Cancel:
+					// A local cancel discards; it is not something to resume.
+					return Result{}, err
+				default:
+				}
+			}
+			// The link failed mid-transfer. Whatever landed is worth resuming, so
+			// keep the part rather than throwing away usable data.
+			keepPart = true
 			return Result{}, err
 		}
 		switch p := f.Payload.(type) {
@@ -585,6 +681,9 @@ func Receive(conn Conn, dstDir string, cfg Config) (Result, error) {
 			var got [32]byte
 			copy(got[:], whole.Sum(nil))
 			if got != item.FileHash {
+				// The bytes are wrong, so the part must go: keeping it would make
+				// the next attempt resume onto known-bad data.
+				keepPart = false
 				_ = conn.Send(proto.Frame{Type: proto.ErrorType, Payload: proto.Error{
 					Code: errs.CodeFileHash, Msg: "file hash mismatch", Retryable: false,
 				}})
