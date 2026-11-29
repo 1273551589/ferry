@@ -273,3 +273,7 @@ func hashOf(path string) ([32]byte, error) {
 }
 
 var _ = blake3.Sum256
+
+// HashFile is the manifest hash for a single file, exported so the web server
+// hashes with exactly the same function the transfer path uses.
+func HashFile(path string) ([32]byte, error) { return hashFile(path, DefaultChunkSize) }

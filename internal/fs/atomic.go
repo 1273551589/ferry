@@ -84,7 +84,10 @@ func NewAtomicWriter(base, rel string) (*AtomicWriter, error) {
 	name := path.Base(rel)
 	// O_EXCL prevents symlink/hardlink attacks and concurrent writers sharing
 	// the same part file. Resume must explicitly validate/open its own part file.
-	if f, err = parent.OpenFile(name+PartSuffix, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600); err != nil {
+	// O_RDWR rather than O_WRONLY: every receiver verifies what it wrote by
+	// reading the part file back, and a write-only descriptor makes that
+	// impossible. O_EXCL still prevents an existing part from being opened.
+	if f, err = parent.OpenFile(name+PartSuffix, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600); err != nil {
 		return nil, errs.ErrDiskIO.Wrap(err)
 	}
 	// The identity of the part file is captured once, at creation. Commit
