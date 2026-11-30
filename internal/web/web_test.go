@@ -333,3 +333,49 @@ func TestDownloadRange(t *testing.T) {
 
 // The QR encoder must produce a matrix of the right size with the three finder
 // patterns in place. Without a decoder this is the strongest available check,
+
+// A chunk index past the declared file size must be refused, not written.
+//
+// Without the bound, a token holder could send index after index and fill the
+// receiver's disk: the size was checked only at complete, by which point the
+// bytes were already in the part file. A token is meant to be shareable, so it
+// must not also be permission to fill the disk.
+func TestChunkPastEOFRejected(t *testing.T) {
+	const size = 100 << 10 // two 64 KiB chunks (the second is short)
+	_, ts, token := fixture(t, size)
+	sid, _ := redeem(t, ts.URL, token)
+	body := make([]byte, 64<<10)
+
+	if code := putChunk(t, ts.URL, sid, 1, 0, body, ""); code != http.StatusNoContent {
+		t.Fatalf("first chunk returned %d", code)
+	}
+	// Two chunks fit this file, so index 1 is the last legal one and index 2 is
+	// past the end. Order is checked first and reports 409 for index 2 (the next
+	// expected is 1); what matters for the disk is that neither index ever
+	// contributes bytes. Send the legal last chunk, then probe the boundary.
+	if code := putChunk(t, ts.URL, sid, 1, 1, body[:36<<10], ""); code != http.StatusNoContent {
+		t.Fatalf("last chunk returned %d", code)
+	}
+	// Both chunks are in; any further index is past EOF.
+	for _, idx := range []int{2, 3, 1_000_000} {
+		if code := putChunk(t, ts.URL, sid, 1, idx, body, ""); code == http.StatusNoContent {
+			t.Fatalf("chunk index %d was accepted after EOF", idx)
+		}
+	}
+}
+
+// A chunk longer than the space left in the file must be refused even when the
+// index itself is legal.
+func TestChunkLongerThanRemainingRejected(t *testing.T) {
+	const size = 100 << 10 // chunk 0 = 64 KiB, chunk 1 = 36 KiB
+	_, ts, token := fixture(t, size)
+	sid, _ := redeem(t, ts.URL, token)
+
+	if code := putChunk(t, ts.URL, sid, 1, 0, make([]byte, 64<<10), ""); code != http.StatusNoContent {
+		t.Fatalf("first chunk returned %d", code)
+	}
+	// The last chunk is only 36 KiB; a full 64 KiB must not be accepted.
+	if code := putChunk(t, ts.URL, sid, 1, 1, make([]byte, 64<<10), ""); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized last chunk returned %d, want 413", code)
+	}
+}

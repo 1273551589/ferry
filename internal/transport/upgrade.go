@@ -105,32 +105,28 @@ func upgradeToDirectBind(ctx context.Context, relay Codec, cfg Config, isRespond
 
 	if isResponder {
 		// Listener first, punch second. See the doc comment.
-		started := make(chan struct{})
-		type res struct {
-			sess Session
-			err  error
+		// Punch first, listen second — the opposite of what this used to do.
+		//
+		// quic.Transport's documented contract: once a PacketConn is handed to a
+		// Transport, it is invalid to call ReadFrom or WriteTo on it. Starting the
+		// listener first and then punching broke that contract, and the two readers
+		// ate each other's datagrams: measured 8 handshake-sized datagrams in, 4
+		// arrived. It showed up as "the punch worked but the connection never came
+		// up", intermittently, depending on which loop read first.
+		//
+		// Listening after the punch is safe because the initiator keeps sending for
+		// punchLinger after it sees our reply, which covers the gap until Accept
+		// starts reading.
+		if _, perr := HolePunch(conn, peerAddr, Magic{}, timeout); perr != nil {
+			return Session{}, perr
 		}
-		ch := make(chan res, 1)
-		go func() {
-			s, serr := QuicOverAcceptStarted(ctx, conn, cfg, started)
-			ch <- res{s, serr}
-		}()
-		select {
-		case <-started:
-		case <-ctx.Done():
-			return Session{}, errs.ErrTimeout.Wrap(ctx.Err())
+		DrainSocket(conn)
+		sess, aerr := QuicOverAccept(ctx, conn, cfg)
+		if aerr != nil {
+			return Session{}, aerr
 		}
-		_, _ = HolePunch(conn, peerAddr, Magic{}, timeout)
-		select {
-		case r := <-ch:
-			if r.err != nil {
-				return Session{}, r.err
-			}
-			keep = true
-			return r.sess, nil
-		case <-ctx.Done():
-			return Session{}, errs.ErrTimeout.Wrap(ctx.Err())
-		}
+		keep = true
+		return sess, nil
 	}
 
 	// Punch on the socket that was advertised, not on a new one.

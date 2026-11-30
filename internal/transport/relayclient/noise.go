@@ -15,12 +15,14 @@ package relayclient
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/flynn/noise"
@@ -53,7 +55,23 @@ var prologue = []byte("ferry-noise-v1")
 const HandshakeTimeout = 10 * time.Second
 
 // handshakeTimeout is the effective value; tests shorten it.
-var handshakeTimeout = HandshakeTimeout
+//
+// Atomic rather than a plain variable because tests run in parallel with the code
+// that reads it: a plain read here is a data race the moment two tests shorten it.
+// Threading a timeout through every signature would be cleaner, but the value only
+// ever changes in tests.
+var handshakeTimeout atomic.Int64
+
+func init() { handshakeTimeout.Store(int64(HandshakeTimeout)) }
+
+// setHandshakeTimeout is what tests use; it returns the previous value to restore.
+func setHandshakeTimeout(d time.Duration) time.Duration {
+	return time.Duration(handshakeTimeout.Swap(int64(d)))
+}
+
+func handshakeDeadline() time.Time {
+	return time.Now().Add(time.Duration(handshakeTimeout.Load()))
+}
 
 // staticFromEd25519 converts an Ed25519 private key into the X25519 form Noise
 // wants. The two are the same curve; only the encoding differs.
@@ -207,7 +225,7 @@ func Handshake(rw io.ReadWriter, localStatic ed25519.PrivateKey, peerStatic ed25
 	// Message 2: e, ee, se — the responder's static key and a proof it holds it.
 	// Read with a deadline so a responder that rejected our message (wrong key,
 	// tampered bytes) cannot leave us waiting forever.
-	reply, err := readMessageBefore(rw, time.Now().Add(handshakeTimeout))
+	reply, err := readMessageBefore(rw, handshakeDeadline())
 	if err != nil {
 		return nil, errs.ErrTimeout.WithHint("no reply to the noise handshake; the peer may not hold the pinned key")
 	}
@@ -219,7 +237,28 @@ func Handshake(rw io.ReadWriter, localStatic ed25519.PrivateKey, peerStatic ed25
 }
 
 // AcceptHandshake drives the responder side.
-func AcceptHandshake(rw io.ReadWriter, localStatic ed25519.PrivateKey, closer func() error) (*Conn, ed25519.PublicKey, error) {
+//
+// expectPeer is not optional. Without it, Noise IK authenticates only the
+// responder: the "I" in IK means the initiator knows the responder's static key,
+// not the other way round. A responder that does not pin the initiator accepts a
+// handshake from anyone who can reach it — which, on the relay path, means anyone
+// holding a relay token. The peer's key arrives in message 1 and nothing else
+// checks it, because the relay path does not run the Ferry HELLO/AUTH handshake
+// that the direct path uses.
+//
+// The check is an explicit comparison after the handshake, not noise.Config's
+// PeerStatic. PeerStatic is a *pre-seeded* remote key: flynn/noise's IK responder
+// rejects message 1 outright with "rs is not nil" when it is set, because the
+// pattern expects to learn the peer's key from the wire. So the library offers no
+// responder-side pinning for IK, and this comparison is the only defence.
+func AcceptHandshake(rw io.ReadWriter, localStatic ed25519.PrivateKey, expectPeer ed25519.PublicKey, closer func() error) (*Conn, ed25519.PublicKey, error) {
+	if len(expectPeer) != ed25519.PublicKeySize {
+		return nil, nil, errs.ErrIdentity.WithHint("relay accept needs the peer's pinned key")
+	}
+	wantX, err := ed25519ToX25519(expectPeer)
+	if err != nil {
+		return nil, nil, errs.ErrIdentity.Wrap(err)
+	}
 	st, err := staticFromEd25519(localStatic)
 	if err != nil {
 		return nil, nil, err
@@ -235,7 +274,7 @@ func AcceptHandshake(rw io.ReadWriter, localStatic ed25519.PrivateKey, closer fu
 	if err != nil {
 		return nil, nil, errs.ErrInternal.Wrap(err)
 	}
-	first, err := readMessageBefore(rw, time.Now().Add(handshakeTimeout))
+	first, err := readMessageBefore(rw, handshakeDeadline())
 	if err != nil {
 		return nil, nil, errs.ErrTimeout.WithHint("no noise message arrived from the initiator")
 	}
@@ -248,6 +287,12 @@ func AcceptHandshake(rw io.ReadWriter, localStatic ed25519.PrivateKey, closer fu
 	peerX := hs.PeerStatic()
 	if len(peerX) != 32 {
 		return nil, nil, errs.ErrIdentity.WithHint("noise handshake yielded no peer key")
+	}
+	// Compare in X25519 space. Converting the peer's key back to Ed25519 loses the
+	// sign bit (X25519's u coordinate cannot carry it), so half of all honest peers
+	// would compare unequal — a false rejection that looks like a network problem.
+	if subtle.ConstantTimeCompare(peerX, wantX) != 1 {
+		return nil, nil, errs.ErrUnauthorized.WithHint("the peer did not prove possession of the pinned key")
 	}
 	reply, cs0, cs1, err := hs.WriteMessage(nil, nil)
 	if err != nil {
@@ -272,6 +317,9 @@ func AcceptHandshake(rw io.ReadWriter, localStatic ed25519.PrivateKey, closer fu
 // deadlocks. net.Pipe does the same rendezvous but with a socket interface that
 // both ends can use symmetrically.
 func FakeHandshakePair(aPriv ed25519.PrivateKey, bPriv ed25519.PrivateKey) (*Conn, *Conn, error) {
+	// Each side pins the other, as a real session does.
+	aPub := aPriv.Public().(ed25519.PublicKey)
+	bPub := bPriv.Public().(ed25519.PublicKey)
 	aConn, bConn := net.Pipe()
 
 	type res struct {
@@ -285,11 +333,11 @@ func FakeHandshakePair(aPriv ed25519.PrivateKey, bPriv ed25519.PrivateKey) (*Con
 	// read, so driving one side on the caller's goroutine blocks until the pipe
 	// has a reader.
 	go func() {
-		c, _, err := AcceptHandshake(bConn, bPriv, func() error { return bConn.Close() })
+		c, _, err := AcceptHandshake(bConn, bPriv, aPub, func() error { return bConn.Close() })
 		respCh <- res{c, err}
 	}()
 	go func() {
-		c, err := Handshake(aConn, aPriv, bPriv.Public().(ed25519.PublicKey), func() error { return aConn.Close() })
+		c, err := Handshake(aConn, aPriv, bPub, func() error { return aConn.Close() })
 		initCh <- res{c, err}
 	}()
 	ai := <-initCh

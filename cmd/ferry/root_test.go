@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -9,7 +12,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zeebo/blake3"
+
 	"github.com/sleep/ferry/internal/errs"
+	"github.com/sleep/ferry/internal/proto"
 )
 
 // run executes the CLI with args and returns stdout, stderr and the error.
@@ -277,5 +283,37 @@ func TestExitCodeThroughWrap(t *testing.T) {
 	wrapped := fmt.Errorf("during send: %w", errs.ErrPerm.Wrap(errs.ErrDiskIO))
 	if got := exitCodeFor(wrapped); got != 5 {
 		t.Fatalf("got %d, want 5", got)
+	}
+}
+
+// A device that collides on the 64-bit device ID must still be refused: trust is
+// the full 32-byte public key, and the ID is only an index into it.
+//
+// The ID is BLAKE3(pub)[:8], so a collision costs about 2^32 work — reachable for
+// a motivated attacker. If verification only looked up the ID and answered yes,
+// such a collision would be complete impersonation.
+func TestTrustedStoreRejectsIDCollision(t *testing.T) {
+	realKey, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherKey, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id proto.DeviceID
+	dg := blake3.Sum256(realKey)
+	copy(id[:], dg[:8])
+	store := &trustedStore{devices: map[string]trustedEntry{
+		hex.EncodeToString(id[:]): {pk: [32]byte(realKey), name: "real"},
+	}}
+
+	if ok, _ := store.VerifyPeer(id, realKey); !ok {
+		t.Fatal("the real key was refused")
+	}
+	// Same ID, different key: the ID lookup succeeds, so only the full-key
+	// comparison can stop this.
+	if ok, _ := store.VerifyPeer(id, otherKey); ok {
+		t.Fatal("a different key was accepted for the same device id")
 	}
 }

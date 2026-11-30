@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net"
 	"strings"
@@ -128,7 +129,7 @@ func TestNoiseRejectsWrongStaticKey(t *testing.T) {
 
 	// The responder is the impostor: it does not hold b's private key, so the
 	// initiator's message 1 (encrypted to b's public key) will not decrypt.
-	err := handshakeExpectError(t, a, b.Public().(ed25519.PublicKey), impostor)
+	err := handshakeExpectError(t, a, b.Public().(ed25519.PublicKey), impostor, a.Public().(ed25519.PublicKey))
 	if err == nil {
 		t.Fatal("handshake with a non-holder of the key succeeded")
 	}
@@ -137,17 +138,19 @@ func TestNoiseRejectsWrongStaticKey(t *testing.T) {
 
 // handshakeExpectError runs an initiator with peerPub against a responder holding
 // respPriv, and returns whichever side failed.
-func handshakeExpectError(t *testing.T, initPriv ed25519.PrivateKey, peerPub ed25519.PublicKey, respPriv ed25519.PrivateKey) error {
+// handshakeExpectError runs an initiator against a responder and returns whichever
+// side failed first. respExpects is the key the responder pins, which is what makes
+// the responder reject an initiator it does not know: the peer's real key.
+func handshakeExpectError(t *testing.T, initPriv ed25519.PrivateKey, peerPub ed25519.PublicKey, respPriv ed25519.PrivateKey, respExpects ed25519.PublicKey) error {
 	t.Helper()
 	// A rejected responder returns without replying, so the initiator relies on the
 	// handshake timeout. Shorten it so the test does not sit for ten seconds.
-	old := handshakeTimeout
-	handshakeTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { handshakeTimeout = old })
+	old := setHandshakeTimeout(300 * time.Millisecond)
+	t.Cleanup(func() { setHandshakeTimeout(old) })
 	aConn, bConn := net.Pipe()
 	errsCh := make(chan error, 2)
 	go func() {
-		_, _, err := AcceptHandshake(bConn, respPriv, func() error { return bConn.Close() })
+		_, _, err := AcceptHandshake(bConn, respPriv, respExpects, func() error { return bConn.Close() })
 		errsCh <- err
 	}()
 	go func() {
@@ -178,7 +181,7 @@ func TestNoiseRejectsStalePeerKey(t *testing.T) {
 	oldB := newIdentity(t)
 
 	// The initiator thinks the peer's key is oldB's.
-	err := handshakeExpectError(t, a, oldB.Public().(ed25519.PublicKey), b)
+	err := handshakeExpectError(t, a, oldB.Public().(ed25519.PublicKey), b, a.Public().(ed25519.PublicKey))
 	if err == nil {
 		t.Fatal("handshake with a stale peer key succeeded")
 	}
@@ -397,4 +400,66 @@ func newHasher() hashWriter { return blake3.New() }
 type hashWriter interface {
 	io.Writer
 	Sum([]byte) []byte
+}
+
+// The relay path must refuse an initiator that does not hold the pinned key.
+//
+// This is the check whose absence was a real hole: Noise IK authenticates the
+// responder to the initiator, not the initiator to the responder. Without an
+// explicit comparison, anyone who can reach the responder — on the relay path,
+// anyone with a relay token — could complete the handshake, send a forged
+// manifest and read the frames the responder sends back. The old
+// TestRelayRejectsImpostor passed for an unrelated reason (the impostor also got
+// the initiator side wrong), so the hole survived a green suite.
+func TestResponderRejectsUnpinnedInitiator(t *testing.T) {
+	_, honest, _ := ed25519.GenerateKey(rand.Reader)
+	_, attacker, _ := ed25519.GenerateKey(rand.Reader)
+	_, responder, _ := ed25519.GenerateKey(rand.Reader)
+
+	old := setHandshakeTimeout(400 * time.Millisecond)
+	t.Cleanup(func() { setHandshakeTimeout(old) })
+
+	aConn, bConn := net.Pipe()
+	type res struct {
+		peer ed25519.PublicKey
+		err  error
+	}
+	respCh := make(chan res, 1)
+	go func() {
+		// The responder pins the honest peer's key, as a real device does.
+		_, peer, err := AcceptHandshake(bConn, responder, honest.Public().(ed25519.PublicKey), func() error { return bConn.Close() })
+		respCh <- res{peer, err}
+	}()
+	// The attacker holds the relay token and the responder's public key, but not
+	// the private key the responder pinned.
+	go func() {
+		_, _ = Handshake(aConn, attacker, responder.Public().(ed25519.PublicKey), func() error { return aConn.Close() })
+	}()
+
+	got := <-respCh
+	if got.err == nil {
+		t.Fatalf("responder accepted an unpinned initiator (it saw %x)", got.peer)
+	}
+	if !errors.Is(got.err, errs.ErrUnauthorized) && !errors.Is(got.err, errs.ErrIdentity) {
+		t.Fatalf("rejected for the wrong reason: %v", got.err)
+	}
+	t.Logf("rejected as expected: %v", got.err)
+}
+
+// And the honest peer must still get through, with the sign-bit trap avoided.
+//
+// X25519 cannot carry the Edwards sign bit, so comparing the peer's raw key
+// against an Ed25519 pin would reject roughly half of all honest peers — a false
+// failure that looks like a network problem.
+func TestResponderAcceptsPinnedInitiatorRepeatedly(t *testing.T) {
+	for i := 0; i < 12; i++ {
+		_, initPriv, _ := ed25519.GenerateKey(rand.Reader)
+		_, respPriv, _ := ed25519.GenerateKey(rand.Reader)
+		a, b, err := FakeHandshakePair(initPriv, respPriv)
+		if err != nil {
+			t.Fatalf("round %d: honest handshake rejected: %v", i, err)
+		}
+		_ = a.Close()
+		_ = b.Close()
+	}
 }

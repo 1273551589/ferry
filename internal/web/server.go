@@ -193,9 +193,41 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request, sess *Sess
 		writeJSON(w, http.StatusConflict, map[string]any{"expected": want})
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxChunkBody+1))
+	// And there must be no chunk past the end of the declared file.
+	//
+	// Order alone is not a bound: a client with a valid token could keep sending
+	// index after index and write until the disk fills up, because the size was
+	// only checked at complete — after the bytes were already on disk. The token
+	// is meant to be shareable, so "holds a valid token" is not the same as
+	// "is trusted with the receiver's disk".
+	chunkSize := int64(s.Device.ChunkSize)
+	if chunkSize <= 0 {
+		chunkSize = 1 << 20
+	}
+	totalChunks := (entry.Size + chunkSize - 1) / chunkSize
+	if int64(idx) >= totalChunks {
+		writeErr(w, http.StatusRequestEntityTooLarge,
+			errs.ErrFrame.WithHint("chunk index is past the end of the file"))
+		return
+	}
+	// Also cap this chunk's length to what is left, so a single request cannot
+	// overshoot the file even if the index is legal.
+	remaining := entry.Size - int64(idx)*chunkSize
+	if remaining > chunkSize {
+		remaining = chunkSize
+	}
+	limit := maxChunkBody
+	if remaining < int64(limit) {
+		limit = int(remaining) + 1
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, int64(limit)))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, errs.ErrDiskIO.Wrap(err))
+		return
+	}
+	if int64(len(body)) > remaining {
+		writeErr(w, http.StatusRequestEntityTooLarge,
+			errs.ErrFrame.WithHint("chunk is longer than the space left in the file"))
 		return
 	}
 	if len(body) > maxChunkBody {

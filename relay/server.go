@@ -115,6 +115,10 @@ func (s *Server) serveConn(ctx context.Context, conn *quic.Conn) {
 	}
 	pc := &quicConn{stream: stream, conn: conn, addr: conn.RemoteAddr().String()}
 	peer, err := s.Relay.Join(req, pc)
+	// Whatever happens next, this connection's per-token slot is returned when it
+	// ends. Join took it before any pairing was attempted.
+	token := req.Token
+	defer s.Relay.ReleaseTokenSlot(token)
 	if err != nil {
 		// Tell the client why in one short line, then close. It is not a frame:
 		// the relay has no framing of its own.
@@ -125,8 +129,11 @@ func (s *Server) serveConn(ctx context.Context, conn *quic.Conn) {
 	}
 	if peer == nil {
 		// This side was the waiter: the partner that arrived owns the pump, so this
-		// goroutine has nothing to copy. Tell the client the pairing succeeded and
-		// then stay alive on the connection.
+		// goroutine has nothing to copy. Its slot was counted in Join and will never
+		// be released by a Pump that does not run here, so hand it back now.
+		s.Relay.ReleasePairSlot()
+		// Tell the client the pairing succeeded and then stay alive on the
+		// connection.
 		//
 		// Returning immediately would drop the last reference to the QUIC
 		// connection in this goroutine; the pump runs in another goroutine and

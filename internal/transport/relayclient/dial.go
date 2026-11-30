@@ -13,6 +13,8 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/sleep/ferry/internal/errs"
+	"github.com/zeebo/blake3"
+
 	"github.com/sleep/ferry/internal/proto"
 )
 
@@ -137,6 +139,11 @@ func Accept(ctx context.Context, cfg Config) (*Conn, ed25519.PublicKey, error) {
 	if cfg.Addr == "" {
 		return nil, nil, errs.ErrRelayDown.WithHint("no relay address configured")
 	}
+	// The peer's key is required, not optional: accepting without it would let any
+	// relay token holder complete the handshake.
+	if len(cfg.PeerPub) != ed25519.PublicKeySize {
+		return nil, nil, errs.ErrIdentity.WithHint("relay accept needs --peer-key")
+	}
 	conn, err := quic.DialAddr(ctx, cfg.Addr, relayTLS(), relayQUIC())
 	if err != nil {
 		return nil, nil, errs.ErrRelayDown.WithHint("cannot reach the relay: " + err.Error())
@@ -166,7 +173,7 @@ func Accept(ctx context.Context, cfg Config) (*Conn, ed25519.PublicKey, error) {
 		_ = stream.Close()
 		return conn.CloseWithError(0, "")
 	}
-	nc, peer, err := AcceptHandshake(stream, cfg.LocalKey, closeAll)
+	nc, peer, err := AcceptHandshake(stream, cfg.LocalKey, cfg.PeerPub, closeAll)
 	if err != nil {
 		_ = closeAll()
 		return nil, nil, err
@@ -188,7 +195,11 @@ func writeJoin(w io.Writer, cfg Config) error {
 	buf = append(buf, cfg.SessionHint[:]...)
 	pub := cfg.LocalKey.Public().(ed25519.PublicKey)
 	var selfID proto.DeviceID
-	copy(selfID[:], pub[:8])
+	// BLAKE3(pub)[:8], the project-wide rule — not pub[:8]. The raw prefix happens
+	// to be the same length and is the mistake this codebase already made once, in
+	// the receive path, where it surfaced as "the peer is offline".
+	dg := blake3.Sum256(pub)
+	copy(selfID[:], dg[:8])
 	th := TargetHash(selfID)
 	buf = append(buf, th[:]...)
 	buf = append(buf, cfg.Token...)

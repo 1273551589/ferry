@@ -222,18 +222,18 @@ func (f Frame) MarshalBinary() ([]byte, error) {
 		if f.Type != PathHintType {
 			return nil, errs.ErrFrame
 		}
-		w.WriteUint8(p.Version)
-		if len(p.IP) != 4 {
-			// A hint without an address is legal (STUN failed); anything else is a
-			// programming error, not something to put on the wire.
-			if len(p.IP) != 0 {
-				return nil, errs.ErrFrame.WithHint("path hint IP must be 4 bytes or empty")
-			}
-			w.WriteUint8(0)
-			w.WriteUint16(0)
+		if len(p.IP) == 0 {
+			// A hint without an address is legal (STUN failed). Only the version is
+			// written: emitting a port the reader would ignore makes two encodings
+			// of the same message, and a codec that does not round-trip byte for
+			// byte is a codec whose frames cannot be compared or hashed.
+			w.WriteUint8(p.Version)
 			break
 		}
-		w.WriteUint8(1)
+		if len(p.IP) != 4 {
+			return nil, errs.ErrFrame.WithHint("path hint IP must be 4 bytes or empty")
+		}
+		w.WriteUint8(p.Version)
 		w.WriteUint16(p.Port)
 		w.WriteRaw(p.IP)
 	case Ping:
@@ -421,10 +421,14 @@ func (f *Frame) UnmarshalBinary(b []byte) error {
 		// flag was set, so a hint without an address left two bytes unread and the
 		// frame was rejected as malformed — a shape mismatch between writer and
 		// reader that the round-trip test caught immediately.
+		// The address is optional and its presence is implied by the frame length,
+		// not by a flag byte: version alone means "STUN failed", version+port+ip
+		// means an address. A flag added a redundant encoding for the same message
+		// and the writer and reader disagreed about the port, which the round-trip
+		// test caught as a fuzz failure.
 		h := PathHint{Version: r.ReadUint8()}
-		hasIP := r.ReadUint8() == 1
-		h.Port = r.ReadUint16()
-		if hasIP {
+		if r.Remaining() >= 6 {
+			h.Port = r.ReadUint16()
 			h.IP = append([]byte(nil), r.ReadRaw(4)...)
 		}
 		payload = h

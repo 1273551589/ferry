@@ -115,9 +115,18 @@ func (l *Listener) Accept(ctx context.Context) (Session, error) {
 		stream *quic.Stream
 		err    error
 	}
+	// The wait for a stream is bounded separately from the caller's budget.
+	//
+	// A peer that fails the handshake never opens one, so waiting on the caller's
+	// context means a rejected probe occupies the listener for its whole deadline —
+	// ten minutes for `ferry listen` — and reports E_TIMEOUT, which reads as "the
+	// network is slow" rather than "that device is not trusted". Two seconds is
+	// generous for a peer that has already completed the QUIC handshake.
+	streamCtx, streamCancel := context.WithTimeout(ctx, streamWait)
+	defer streamCancel()
 	streamCh := make(chan streamResult, 1)
 	go func() {
-		st, serr := conn.AcceptStream(ctx)
+		st, serr := conn.AcceptStream(streamCtx)
 		streamCh <- streamResult{stream: st, err: serr}
 	}()
 	var stream *quic.Stream
@@ -125,9 +134,13 @@ func (l *Listener) Accept(ctx context.Context) (Session, error) {
 	case res := <-streamCh:
 		stream, err = res.stream, res.err
 	case <-conn.Context().Done():
+		streamCancel()
+		<-streamCh // join: the goroutine must not outlive this call
 		_ = conn.CloseWithError(0x02, "no stream")
 		return Session{}, errs.ErrUnauthorized.WithHint("peer failed the handshake")
 	case <-ctx.Done():
+		streamCancel()
+		<-streamCh
 		_ = conn.CloseWithError(0x02, "no stream")
 		return Session{}, errs.ErrTimeout.Wrap(ctx.Err())
 	}
@@ -218,6 +231,9 @@ func Dial(ctx context.Context, addr string, cfg Config, peer ed25519.PublicKey) 
 	}
 	return sess, nil
 }
+
+// streamWait bounds how long a connected peer has to open its first stream.
+const streamWait = 2 * time.Second
 
 // peerKeyOf extracts the Ed25519 key the peer proved possession of.
 func peerKeyOf(conn *quic.Conn) (ed25519.PublicKey, error) {

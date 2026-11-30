@@ -231,8 +231,17 @@ func (r *Relay) Join(req Request, conn Conn) (Conn, error) {
 		ok, err := r.auth.Allow(req.Token)
 		if err != nil || !ok {
 			r.stats.Rejected.Add(1)
+			if err != nil && errs.CodeOf(err) == errs.CodeQuota {
+				return nil, err
+			}
 			return nil, errs.ErrUnauthorized.WithHint("relay token is not valid")
 		}
+	}
+	// Occupy a per-token slot for this connection. Released when the caller is done
+	// with the connection, either by Pump or by the server on the waiting side.
+	if err := r.claimTokenSlot(req.Token); err != nil {
+		r.stats.Rejected.Add(1)
+		return nil, err
 	}
 	r.mu.Lock()
 	if existing, ok := r.waiting[req.SessionHint]; ok {
@@ -279,6 +288,57 @@ func (r *Relay) Join(req Request, conn Conn) (Conn, error) {
 	}
 }
 
+// slotHolder is the optional interface an Auth implements when it can bound
+// concurrent sessions per token. HMACAuth does; a custom Auth may not.
+type slotHolder interface {
+	claim(token string) bool
+	release(token string)
+}
+
+// claimTokenSlot occupies a per-token slot for the life of a session.
+//
+// Without this the per-token limit was decoration: Allow read a counter that
+// nothing ever incremented, so one leaked token could fill the relay and the
+// operator's "8 sessions per token" belief was simply false.
+func (r *Relay) claimTokenSlot(token string) error {
+	if h, ok := r.auth.(slotHolder); ok {
+		if !h.claim(token) {
+			return errs.ErrQuota.WithHint("too many sessions for this token")
+		}
+	}
+	return nil
+}
+
+func (r *Relay) releaseTokenSlot(token string) {
+	if h, ok := r.auth.(slotHolder); ok {
+		h.release(token)
+	}
+}
+
+// ReleasePairSlot returns a session slot that was taken by a successful pairing
+// but will not be used by Pump.
+//
+// Pairing increments the global slot count in Join, and Pump decrements it on the
+// way out. That leaves a hole: the side that was already waiting learns it is
+// paired but does not run Pump — the arriving side does — so its increment is
+// never undone and the relay permanently loses one slot per pairing. Twenty of
+// those and the relay refuses everyone, which looks like "the relay is down".
+//
+// The server calls this on the waiting side once it knows the pairing succeeded.
+func (r *Relay) ReleasePairSlot() {
+	r.mu.Lock()
+	if r.pairs > 0 {
+		r.pairs--
+	}
+	r.mu.Unlock()
+}
+
+// ReleaseTokenSlot gives back the per-token slot taken in Join. The server calls
+// it when it stops using a connection, whichever path it took.
+func (r *Relay) ReleaseTokenSlot(token string) {
+	r.releaseTokenSlot(token)
+}
+
 // Pump copies bytes both ways and reports the count.
 //
 // It is a plain io.Copy in each direction: the relay cannot inspect the stream,
@@ -301,25 +361,61 @@ func (r *Relay) Pump(a, b Conn) (int64, int64) {
 			_ = b.Close()
 		})
 	}
+	// The idle timer measures *inactivity*, not session age.
+	//
+	// The first version armed one timer when the pump started and never reset it,
+	// so every relayed transfer was cut off after IdleTimeout regardless of
+	// traffic — five minutes in production. A transfer that takes longer than five
+	// minutes is normal for a large file over a slow link.
+	var idle *time.Timer
+	var idleC <-chan time.Time
+	if r.limits.IdleTimeout > 0 {
+		idle = time.NewTimer(r.limits.IdleTimeout)
+		idleC = idle.C
+		defer idle.Stop()
+	}
+	// touch is called whenever bytes move; it restarts the window.
+	touch := func() {
+		if idle == nil {
+			return
+		}
+		select {
+		case <-idle.C:
+		default:
+		}
+		idle.Reset(r.limits.IdleTimeout)
+	}
 	copyOne := func(dst, src Conn, n *int64) {
 		defer wg.Done()
 		buf := make([]byte, bufSize)
-		written, _ := io.CopyBuffer(dst, src, buf)
-		atomic.StoreInt64(n, written)
-		r.stats.BytesRelayed.Add(written)
+		// Copy in steps so a long transfer keeps resetting the idle window. A single
+		// io.CopyBuffer cannot report progress until it finishes, which is the same
+		// as having no timer at all for the length of the transfer.
+		var total int64
+		for {
+			read, rerr := src.Read(buf)
+			if read > 0 {
+				if _, werr := dst.Write(buf[:read]); werr != nil {
+					break
+				}
+				total += int64(read)
+				touch()
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		atomic.StoreInt64(n, total)
+		r.stats.BytesRelayed.Add(total)
 		shutdown()
 	}
 	go copyOne(a, b, &ba)
 	go copyOne(b, a, &ab)
-	// An idle pair that never sends anything still has to time out, or a dead
-	// phone holds a slot forever.
-	if r.limits.IdleTimeout > 0 {
+	if idle != nil {
 		go func() {
-			t := time.NewTimer(r.limits.IdleTimeout)
-			defer t.Stop()
 			select {
 			case <-stop:
-			case <-t.C:
+			case <-idleC:
 				shutdown()
 			}
 		}()

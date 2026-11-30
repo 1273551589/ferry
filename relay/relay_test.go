@@ -500,3 +500,179 @@ func runClient(ctx context.Context, addr, token string, h [16]byte, side int) (i
 	}
 	return side, nil
 }
+
+// A session that keeps sending must not be cut off by the idle timeout.
+//
+// The timer used to be armed once when the pump started and never reset, so every
+// relayed transfer died at IdleTimeout regardless of traffic — five minutes in
+// production, shorter than a large file over a slow link takes.
+//
+// The test writes for longer than the timeout and then stops; the pump must still
+// be running when the writer stops, which is the property that was broken.
+func TestIdleTimeoutDoesNotKillActiveSession(t *testing.T) {
+	lim := DefaultLimits()
+	lim.IdleTimeout = 250 * time.Millisecond
+	r := New(lim, nil)
+
+	a, b := pipePair()
+	defer a.Close()
+	defer b.Close()
+
+	// Drain the far end so writes do not block on the pipe's rendezvous.
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		buf := make([]byte, 4096)
+		for {
+			if _, err := b.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	writeUntil := time.Now().Add(900 * time.Millisecond)
+	var wrote int
+	go func() {
+		buf := make([]byte, 64)
+		for time.Now().Before(writeUntil) {
+			n, err := a.Write(buf)
+			wrote += n
+			if err != nil {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		// Stop writing; the idle timer may now fire, which is correct.
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		r.Pump(a, b)
+		close(done)
+	}()
+
+	// At 900ms of continuous traffic the pump must still be alive, even though the
+	// idle timeout is 250ms.
+	time.Sleep(700 * time.Millisecond)
+	select {
+	case <-done:
+		t.Fatalf("pump exited after ~700ms while still receiving traffic (idle timeout %v)", lim.IdleTimeout)
+	default:
+	}
+	t.Logf("pump still alive at 700ms with a %v idle timeout", lim.IdleTimeout)
+
+	// Let the writer stop, then the idle timeout should end the session.
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("pump never exited after traffic stopped")
+	}
+}
+
+// A successful pairing must not leak a session slot on the waiting side.
+//
+// Join counts the slot; Pump gives it back. The waiting side never runs Pump, so
+// without an explicit release each pairing permanently consumed one slot, and
+// after MaxSessions pairings the relay refused every new client — reported as
+// "relay is down", which points at the wrong thing entirely.
+func TestPairingDoesNotLeakSlots(t *testing.T) {
+	lim := DefaultLimits()
+	lim.MaxSessions = 3
+	r := New(lim, nil)
+	req := Request{SessionHint: hint(7)}
+
+	for i := 0; i < lim.MaxSessions; i++ {
+		a, b := pipePair()
+		paired := make(chan Conn, 1)
+		go func() {
+			if peer, err := r.Join(req, a); err == nil && peer != nil {
+				paired <- peer
+			}
+		}()
+		// Second join pairs with the first and returns the waiting side's conn.
+		peer, err := r.Join(req, b)
+		if err != nil {
+			t.Fatalf("pairing %d failed: %v", i, err)
+		}
+		<-paired
+		// Simulate the server: the waiting side (peer == nil path) releases now.
+		r.ReleasePairSlot()
+		// The arriving side would run Pump; releasing here stands in for it.
+		r.ReleasePairSlot()
+		_ = a.Close()
+		_ = b.Close()
+		_ = peer
+	}
+
+	// All slots must be free again, so a new pairing still works.
+	a, b := pipePair()
+	defer a.Close()
+	defer b.Close()
+	got := make(chan Conn, 1)
+	go func() {
+		if peer, err := r.Join(req, a); err == nil && peer != nil {
+			got <- peer
+		}
+	}()
+	if _, err := r.Join(req, b); err != nil {
+		t.Fatalf("relay refused a pairing after %d previous ones: %v", lim.MaxSessions, err)
+	}
+	<-got
+	r.ReleasePairSlot()
+	r.ReleasePairSlot()
+}
+
+// The per-token session cap must actually cap.
+//
+// claim/release existed but were never called, and Allow read a counter nothing
+// incremented — so a single leaked token could open unbounded sessions while the
+// operator believed MaxSessionsPerToken was enforced.
+func TestPerTokenLimitIsEnforced(t *testing.T) {
+	sec := []byte("test-secret-for-token-cap")
+	perToken := 2
+	auth := NewHMACAuth(sec, Limits{MaxSessionsPerToken: perToken, MaxSessions: 100})
+	tok := auth.Issue("leaky")
+	a := New(Limits{MaxSessions: 100, MaxSessionsPerToken: perToken, PairTimeout: 100 * time.Millisecond}, auth)
+
+	var held []Conn
+	opened := 0
+	for i := 0; i < perToken*3; i++ {
+		c, _ := pipePair()
+		// A unique hint per attempt so nothing pairs; each join holds its slot.
+		var h [16]byte
+		h[0] = byte(i)
+		// A join with no partner waits, times out, and holds its slot the whole
+		// time — which is exactly the state that must be capped.
+		_, err := a.Join(Request{Token: tok, SessionHint: h}, c)
+		switch {
+		case err == nil:
+			opened++
+			held = append(held, c)
+		case errs.CodeOf(err) == errs.CodeQuota:
+			// Expected once the cap is reached.
+		case errs.CodeOf(err) == errs.CodeTimeout:
+			opened++
+			held = append(held, c)
+		default:
+			t.Fatalf("attempt %d failed for the wrong reason: %v", i, err)
+		}
+	}
+	if opened != perToken {
+		t.Fatalf("opened %d sessions with MaxSessionsPerToken=%d", opened, perToken)
+	}
+	// Releasing must let a new session through, or the cap would be a one-way door.
+	for _, c := range held {
+		a.ReleaseTokenSlot(tok)
+		_ = c.Close()
+	}
+	c, _ := pipePair()
+	defer c.Close()
+	var h [16]byte
+	h[0] = 0xFF
+	// Getting past the quota is the assertion; a timeout means the slot was free and
+	// the connection got as far as waiting for a peer, which is the correct outcome.
+	if _, err := a.Join(Request{Token: tok, SessionHint: h}, c); errs.CodeOf(err) == errs.CodeQuota {
+		t.Fatalf("slot was not returned after release: %v", err)
+	}
+	a.ReleaseTokenSlot(tok)
+}
