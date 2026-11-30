@@ -125,6 +125,8 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 		relayAddr      string
 		relayToken     string
 		forceRelay     bool
+		punchTarget    string
+		punchBind      string
 	)
 	cmd := &cobra.Command{
 		Use:   "send <file>",
@@ -197,6 +199,39 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 					// "the peer is offline".
 					fmt.Fprintf(cmd.ErrOrStderr(), "using relay path (end-to-end encrypted, hint %x)\n",
 						relayclient.SessionHint(tcfg.LocalDeviceID, target.DeviceID))
+				}
+			} else if punchTarget != "" {
+				// Punch first, then run QUIC over the socket that was just opened.
+				// The socket must be reused: a NAT mapping belongs to the 5-tuple,
+				// so dialling from a fresh socket would reach a port the peer's NAT
+				// has never seen.
+				peerAddr, rerr := net.ResolveUDPAddr("udp4", punchTarget)
+				if rerr != nil {
+					return errs.ErrNotFound.Wrap(rerr)
+				}
+				if !g.json {
+					fmt.Fprintf(cmd.ErrOrStderr(), "punching a direct path to %s\n", peerAddr)
+				}
+				bind := "0.0.0.0:0"
+				if punchBind != "" {
+					bind = punchBind
+				}
+				out, perr := transport.Punch(ctx, transport.PunchConfig{
+					Bind:       bind,
+					PeerPublic: peerAddr,
+					Timeout:    transport.PunchTimeout,
+				})
+				if perr != nil {
+					return perr
+				}
+				sess, err = transport.QuicOver(ctx, out.Socket, out.Peer, peerKey, tcfg)
+				if err != nil {
+					_ = out.Socket.Close()
+					return err
+				}
+				if !g.json {
+					fmt.Fprintf(cmd.ErrOrStderr(), "direct path is up (rtt %v, our mapping %s:%d)\n",
+						out.RTT.Round(time.Millisecond), out.Local.IP, out.Local.Port)
 				}
 			} else {
 				sess, err = transport.Dial(ctx, target.Addr, tcfg, peerKey)
@@ -302,6 +337,8 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 	cmd.Flags().StringVar(&relayAddr, "relay", "", "relay address host:port; traffic is end-to-end encrypted")
 	cmd.Flags().StringVar(&relayToken, "relay-token", "", "relay token issued by the operator")
 	cmd.Flags().BoolVar(&forceRelay, "force-relay", false, "require the relay path and fail rather than falling back")
+	cmd.Flags().StringVar(&punchTarget, "punch", "", "punch a direct UDP path to this public address first")
+	cmd.Flags().StringVar(&punchBind, "punch-bind", "", "local UDP address to punch from (fixed port helps the peer aim)")
 
 	_ = cmd.MarkFlagRequired("to")
 	_ = cmd.MarkFlagRequired("peer-key")
@@ -318,6 +355,8 @@ func newRecvCmd(g *globalFlags) *cobra.Command {
 		conflictPolicy string
 		relayAddr      string
 		relayToken     string
+		punchListen    string
+		punchPeer      string
 	)
 	cmd := &cobra.Command{
 		Use:   "recv",
@@ -412,6 +451,65 @@ func newRecvCmd(g *globalFlags) *cobra.Command {
 					return rerr
 				}
 				sess = transport.Session{Peer: peerID, Conn: rconn, Path: proto.PathRelay, Close: rconn.Close}
+			} else if punchListen != "" {
+				// Bind a socket, learn our mapping, publish it out of band, then
+				// wait for the peer's QUIC handshake on that same socket. The
+				// announcement is the operator's job (the CLI prints the address);
+				// what happens here is only the receiving half.
+				pc, perr := net.ListenPacket("udp4", punchListen)
+				if perr != nil {
+					return errs.ErrDiskIO.Wrap(perr)
+				}
+				pconn, ok := pc.(*net.UDPConn)
+				if !ok {
+					_ = pc.Close()
+					return errs.ErrInternal.WithHint("expected a UDP socket")
+				}
+				defer pconn.Close()
+				if mapped, merr := transport.DiscoverMapping(pconn, transport.DefaultSTUNServers[0], 3*time.Second); merr == nil {
+					fmt.Fprintf(cmd.ErrOrStderr(), "punch: our public address is %s:%d\n", mapped.IP, mapped.Port)
+				} else {
+					fmt.Fprintf(cmd.ErrOrStderr(), "punch: listening on %s (STUN unreachable: %v)\n", pconn.LocalAddr(), merr)
+				}
+				// Both sides must send before either NAT will let a packet in: the
+				// outbound packet is what creates the mapping. A receiver that only
+				// waits can never be reached, which is exactly how the first version
+				// of this failed — and the error said "symmetric NAT", which was
+				// wrong about the cause.
+				// Order matters and was learned the hard way: start the QUIC listener
+				// first, wait until it is actually reading, and only then punch.
+				// A probe that arrives before quic-go's read loop starts is a
+				// datagram nobody consumes, and with a short handshake timeout the
+				// connection fails as though the punch had not worked.
+				type acceptOut struct {
+					sess transport.Session
+					err  error
+				}
+				acceptCh := make(chan acceptOut, 1)
+				started := make(chan struct{})
+				go func() {
+					ss, serr := transport.QuicOverAcceptStarted(ctx, pconn, tcfg, started)
+					acceptCh <- acceptOut{ss, serr}
+				}()
+				<-started
+				if punchPeer != "" {
+					peerAddr, aerr := net.ResolveUDPAddr("udp4", punchPeer)
+					if aerr != nil {
+						return errs.ErrNotFound.Wrap(aerr)
+					}
+					fmt.Fprintf(cmd.ErrOrStderr(), "punch: probing %s\n", peerAddr)
+					if res, herr := transport.HolePunch(pconn, peerAddr, transport.Magic{}, transport.PunchTimeout); herr == nil {
+						fmt.Fprintf(cmd.ErrOrStderr(), "punch: peer answered from %s after %v\n",
+							res.PeerAddr, res.RTT.Round(time.Millisecond))
+					} else {
+						fmt.Fprintf(cmd.ErrOrStderr(), "punch: no reply (%v); still waiting for QUIC\n", herr)
+					}
+				}
+				out := <-acceptCh
+				if out.err != nil {
+					return out.err
+				}
+				sess = out.sess
 			} else {
 				sess, err = ln.Accept(ctx)
 				if err != nil {
@@ -456,6 +554,8 @@ func newRecvCmd(g *globalFlags) *cobra.Command {
 	cmd.Flags().StringVar(&conflictPolicy, "conflict", "rename", "existing file policy: rename|overwrite|skip|fail")
 	cmd.Flags().StringVar(&relayAddr, "relay", "", "relay address host:port; use the encrypted relay path")
 	cmd.Flags().StringVar(&relayToken, "relay-token", "", "relay token issued by the operator")
+	cmd.Flags().StringVar(&punchListen, "punch", "", "listen on this UDP address and accept a punched direct path")
+	cmd.Flags().StringVar(&punchPeer, "peer-addr", "", "with --punch, also probe this address (both sides must send)")
 	return cmd
 }
 

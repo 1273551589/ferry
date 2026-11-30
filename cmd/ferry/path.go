@@ -29,6 +29,7 @@ func newPathCmd(g *globalFlags) *cobra.Command {
 		peerKey    string
 		relayAddr  string
 		relayToken string
+		punchAddr  string
 	)
 	cmd := &cobra.Command{
 		Use:   "path <device>",
@@ -115,8 +116,41 @@ func newPathCmd(g *globalFlags) *cobra.Command {
 					},
 				})
 			}
+			// The WAN attempt punches a direct path and falls back to nothing: if it
+			// fails the relay attempt (if any) still answers, and the selector keeps
+			// whichever path is cheapest.
+			if punchAddr != "" {
+				attempts = append(attempts, transport.Attempt{
+					Kind: proto.PathWAN, Name: "wan",
+					Dial: func(ctx context.Context) (transport.Session, error) {
+						peerAddr, err := net.ResolveUDPAddr("udp4", punchAddr)
+						if err != nil {
+							return transport.Session{}, errs.ErrNotFound.Wrap(err)
+						}
+						out, perr := transport.Punch(ctx, transport.PunchConfig{
+							Bind:       "0.0.0.0:0",
+							PeerPublic: peerAddr,
+							Timeout:    transport.PunchTimeout,
+						})
+						if perr != nil {
+							return transport.Session{}, perr
+						}
+						pk := target.PeerKey
+						if len(pk) != 32 {
+							_ = out.Socket.Close()
+							return transport.Session{}, errs.ErrIdentity.WithHint("--peer-key is needed to punch")
+						}
+						sess, qerr := transport.QuicOver(ctx, out.Socket, out.Peer, pk, tcfg)
+						if qerr != nil {
+							_ = out.Socket.Close()
+							return transport.Session{}, qerr
+						}
+						return sess, nil
+					},
+				})
+			}
 			if len(attempts) == 0 {
-				return errs.ErrNotFound.WithHint("nothing to probe: pass host:port or --relay")
+				return errs.ErrNotFound.WithHint("nothing to probe: pass host:port, --relay or --punch")
 			}
 			got, raceErr := sel.Race(context.Background(), target.DeviceID, attempts)
 			if got.Session.Close != nil {
@@ -176,6 +210,7 @@ func newPathCmd(g *globalFlags) *cobra.Command {
 	cmd.Flags().StringVar(&peerKey, "peer-key", "", "peer's Ed25519 public key, hex (with host:port)")
 	cmd.Flags().StringVar(&relayAddr, "relay", "", "also probe this relay host:port")
 	cmd.Flags().StringVar(&relayToken, "relay-token", "", "relay token for the probe")
+	cmd.Flags().StringVar(&punchAddr, "punch", "", "punch a direct UDP path to this public address")
 	return cmd
 }
 

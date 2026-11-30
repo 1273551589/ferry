@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/sleep/ferry/internal/errs"
@@ -52,6 +53,10 @@ func DiscoverMapping(conn *net.UDPConn, server string, timeout time.Duration) (M
 		return MappedAddress{}, errs.ErrRelayDown.Wrap(err)
 	}
 	req, txID := newBindingRequest()
+	// The deadline set here belongs to this query. Leaving it behind makes the
+	// next user of the socket — usually a QUIC handshake on the socket this
+	// mapping was discovered for — inherit a deadline that has already expired.
+	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
 	if _, err := conn.WriteToUDP(req, addr); err != nil {
 		return MappedAddress{}, errs.ErrDiskIO.Wrap(err)
 	}
@@ -148,6 +153,13 @@ func parseBindingResponse(b []byte, tx [12]byte) (MappedAddress, bool) {
 	return MappedAddress{}, false
 }
 
+// punchLinger is how long a side keeps sending after the peer first answers.
+//
+// Too short and the peer's mapping expires before it can answer; too long and a
+// punch that already succeeded wastes packets. 600 ms covers two round trips on a
+// congested link, which is the case this exists for.
+const punchLinger = 600 * time.Millisecond
+
 // PunchResult is the outcome of a hole-punching attempt.
 type PunchResult struct {
 	// PeerAddr is the address the peer's packets came from, which is the address
@@ -177,8 +189,17 @@ func HolePunch(conn *net.UDPConn, peer *net.UDPAddr, self Magic, timeout time.Du
 
 	// Repeated sends, because the first packet to a NAT mapping is the one most
 	// likely to be dropped while the mapping is being created.
+	//
+	// The sender is joined with a WaitGroup before this function returns. Without
+	// the join it can still be inside WriteToUDP when the caller hands the socket
+	// to QUIC, and those 16-byte probes arrive interleaved with the handshake —
+	// quic-go drops them as unparseable and, with a short handshake timeout, the
+	// connection never comes up. That failure looks exactly like a failed punch.
+	var wg sync.WaitGroup
 	stop := make(chan struct{})
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		t := time.NewTicker(200 * time.Millisecond)
 		defer t.Stop()
 		for {
@@ -193,24 +214,46 @@ func HolePunch(conn *net.UDPConn, peer *net.UDPAddr, self Magic, timeout time.Du
 			}
 		}
 	}()
+	// stopSending is the single place that stops the sender and waits for it.
+	stopSending := func() {
+		select {
+		case <-stop:
+		default:
+			close(stop)
+		}
+		wg.Wait()
+	}
 	_, _ = conn.WriteToUDP(payload, peer)
 
 	buf := make([]byte, 64)
 	for {
 		if err := conn.SetReadDeadline(deadline); err != nil {
-			close(stop)
+			stopSending()
 			return PunchResult{}, errs.ErrDiskIO.Wrap(err)
 		}
 		n, from, err := conn.ReadFromUDP(buf)
 		if err != nil {
-			close(stop)
+			stopSending()
 			return PunchResult{}, errs.ErrTimeout.WithHint(
 				"hole punching failed; the peer is probably behind a symmetric NAT")
 		}
-		if n == len(payload) && string(buf[:15]) == string(payload[:15]) {
-			close(stop)
-			return PunchResult{PeerAddr: from, RTT: time.Since(start)}, nil
+		if n != len(payload) || string(buf[:15]) != string(payload[:15]) {
+			continue
 		}
+		rtt := time.Since(start)
+		// Keep sending for a moment after the first reply: the peer may have
+		// started later, and until it sends, its NAT has no mapping for us.
+		lingerUntil := time.Now().Add(punchLinger)
+		for time.Now().Before(lingerUntil) {
+			_, _ = conn.WriteToUDP(payload, peer)
+			time.Sleep(50 * time.Millisecond)
+			_ = conn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+			_, _, _ = conn.ReadFromUDP(buf)
+		}
+		stopSending()
+		// Every deadline this function set must be cleared: quic-go sets its own.
+		_ = conn.SetReadDeadline(time.Time{})
+		return PunchResult{PeerAddr: from, RTT: rtt}, nil
 	}
 }
 
