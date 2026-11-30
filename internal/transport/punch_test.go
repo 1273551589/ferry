@@ -46,15 +46,26 @@ func TestPunchThenQuic(t *testing.T) {
 	defer initConn.Close()
 
 	// Answer the probe so Punch sees a reply from the peer's address.
+	//
+	// This goroutine must be gone before the test returns: it reads from the same
+	// socket quic-go is about to use, and a leftover reader that survives into the
+	// next test competes with that test's transport. The symptom was a later test
+	// failing with a QUIC idle timeout even though it passed on its own.
+	echoDone := make(chan struct{})
+	t.Cleanup(func() { <-echoDone })
 	go func() {
+		defer close(echoDone)
 		buf := make([]byte, 64)
 		for {
-			if err := responderConn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			if err := responderConn.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
 				return
 			}
 			n, from, e := responderConn.ReadFromUDP(buf)
 			if e != nil {
-				return
+				if ctx.Err() != nil {
+					return
+				}
+				continue
 			}
 			_, _ = responderConn.WriteToUDP(buf[:n], from)
 		}

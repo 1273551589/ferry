@@ -21,10 +21,14 @@ const (
 	CancelType      Type = 0x17
 	DoneType        Type = 0x18
 	ResumeStateType Type = 0x19
-	PingType        Type = 0x20
-	PongType        Type = 0x21
-	ErrorType       Type = 0x22
-	StatsType       Type = 0x23
+	// PathHintType carries a punching address: the sender's own STUN mapping, so
+	// the peer can aim a probe at it. It rides the encrypted relay channel, which
+	// is the only path the two peers share before one exists.
+	PathHintType Type = 0x1A
+	PingType     Type = 0x20
+	PongType     Type = 0x21
+	ErrorType    Type = 0x22
+	StatsType    Type = 0x23
 )
 const ProtocolVersion uint16 = 1
 const (
@@ -170,6 +174,18 @@ type ResumeState struct {
 	SessionID SessionID
 	PerFile   []FileState
 }
+
+// PathHint is one side's punching address, sent over the relay.
+//
+// Version is present so a future change (IPv6, several candidates) can be told
+// apart from this one instead of being misparsed as a v4 address.
+type PathHint struct {
+	Version uint8
+	Port    uint16
+	// IP is four bytes, network order. Empty means "I could not learn my mapping".
+	IP []byte
+}
+
 type Ping struct{ Nonce uint64 }
 type Pong struct{ Nonce uint64 }
 type Error struct {

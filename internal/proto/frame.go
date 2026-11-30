@@ -218,6 +218,24 @@ func (f Frame) MarshalBinary() ([]byte, error) {
 			w.WriteUint32(v.FileID)
 			writeBitmap(w, v.Bitmap)
 		}
+	case PathHint:
+		if f.Type != PathHintType {
+			return nil, errs.ErrFrame
+		}
+		w.WriteUint8(p.Version)
+		if len(p.IP) != 4 {
+			// A hint without an address is legal (STUN failed); anything else is a
+			// programming error, not something to put on the wire.
+			if len(p.IP) != 0 {
+				return nil, errs.ErrFrame.WithHint("path hint IP must be 4 bytes or empty")
+			}
+			w.WriteUint8(0)
+			w.WriteUint16(0)
+			break
+		}
+		w.WriteUint8(1)
+		w.WriteUint16(p.Port)
+		w.WriteRaw(p.IP)
 	case Ping:
 		if f.Type != PingType {
 			return nil, errs.ErrFrame
@@ -262,7 +280,9 @@ func (f Frame) MarshalBinary() ([]byte, error) {
 	return b, nil
 }
 func known(t Type) bool {
-	return t >= HelloType && t <= PairResultType || t >= OfferType && t <= ResumeStateType || t >= PingType && t <= StatsType
+	return t >= HelloType && t <= PairResultType ||
+		t >= OfferType && t <= PathHintType ||
+		t >= PingType && t <= StatsType
 }
 
 // UnmarshalBinary consumes exactly one frame and commits only on success.
@@ -395,6 +415,19 @@ func (f *Frame) UnmarshalBinary(b []byte) error {
 			p.PerFile[i] = FileState{r.ReadUint32(), readBitmap(r)}
 		}
 		payload = p
+	case PathHintType:
+		// The layout is fixed: version, has-IP flag, port, then four address bytes
+		// only when the flag is set. The first version read the port only when the
+		// flag was set, so a hint without an address left two bytes unread and the
+		// frame was rejected as malformed — a shape mismatch between writer and
+		// reader that the round-trip test caught immediately.
+		h := PathHint{Version: r.ReadUint8()}
+		hasIP := r.ReadUint8() == 1
+		h.Port = r.ReadUint16()
+		if hasIP {
+			h.IP = append([]byte(nil), r.ReadRaw(4)...)
+		}
+		payload = h
 	case PingType:
 		payload = Ping{r.ReadUint64()}
 	case PongType:

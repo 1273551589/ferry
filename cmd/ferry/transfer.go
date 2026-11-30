@@ -127,6 +127,7 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 		forceRelay     bool
 		punchTarget    string
 		punchBind      string
+		noUpgrade      bool
 	)
 	cmd := &cobra.Command{
 		Use:   "send <file>",
@@ -199,6 +200,23 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 					// "the peer is offline".
 					fmt.Fprintf(cmd.ErrOrStderr(), "using relay path (end-to-end encrypted, hint %x)\n",
 						relayclient.SessionHint(tcfg.LocalDeviceID, target.DeviceID))
+				}
+				// Try to replace the relay with a direct path. Any failure is fine:
+				// the relay is already carrying frames. This is why the upgrade gets
+				// a short deadline and no retry.
+				if !noUpgrade {
+					uctx, ucancel := context.WithTimeout(ctx, transport.PunchTimeout+2*time.Second)
+					direct, uerr := transport.UpgradeToDirect(uctx, rconn, tcfg, false, peerKey)
+					ucancel()
+					if uerr == nil {
+						if !g.json {
+							fmt.Fprintln(cmd.ErrOrStderr(), "relay upgraded to a direct path")
+						}
+						_ = rconn.Close()
+						sess = direct
+					} else if !g.json {
+						fmt.Fprintf(cmd.ErrOrStderr(), "staying on the relay (%v)\n", uerr)
+					}
 				}
 			} else if punchTarget != "" {
 				// Punch first, then run QUIC over the socket that was just opened.
@@ -339,6 +357,7 @@ func newSendCmd(g *globalFlags) *cobra.Command {
 	cmd.Flags().BoolVar(&forceRelay, "force-relay", false, "require the relay path and fail rather than falling back")
 	cmd.Flags().StringVar(&punchTarget, "punch", "", "punch a direct UDP path to this public address first")
 	cmd.Flags().StringVar(&punchBind, "punch-bind", "", "local UDP address to punch from (fixed port helps the peer aim)")
+	cmd.Flags().BoolVar(&noUpgrade, "no-upgrade", false, "stay on the relay instead of trying a direct path")
 
 	_ = cmd.MarkFlagRequired("to")
 	_ = cmd.MarkFlagRequired("peer-key")
@@ -357,6 +376,7 @@ func newRecvCmd(g *globalFlags) *cobra.Command {
 		relayToken     string
 		punchListen    string
 		punchPeer      string
+		noUpgrade      bool
 	)
 	cmd := &cobra.Command{
 		Use:   "recv",
@@ -451,6 +471,22 @@ func newRecvCmd(g *globalFlags) *cobra.Command {
 					return rerr
 				}
 				sess = transport.Session{Peer: peerID, Conn: rconn, Path: proto.PathRelay, Close: rconn.Close}
+				// The responder half of the upgrade. Must run before any transfer
+				// frame: readPathHint refuses to swallow one.
+				if !noUpgrade {
+					uctx, ucancel := context.WithTimeout(ctx, transport.PunchTimeout+2*time.Second)
+					direct, uerr := transport.UpgradeToDirect(uctx, rconn, tcfg, true, pk)
+					ucancel()
+					if uerr == nil {
+						if !g.json {
+							fmt.Fprintln(cmd.ErrOrStderr(), "relay upgraded to a direct path")
+						}
+						_ = rconn.Close()
+						sess = direct
+					} else if !g.json {
+						fmt.Fprintf(cmd.ErrOrStderr(), "staying on the relay (%v)\n", uerr)
+					}
+				}
 			} else if punchListen != "" {
 				// Bind a socket, learn our mapping, publish it out of band, then
 				// wait for the peer's QUIC handshake on that same socket. The
@@ -556,6 +592,7 @@ func newRecvCmd(g *globalFlags) *cobra.Command {
 	cmd.Flags().StringVar(&relayToken, "relay-token", "", "relay token issued by the operator")
 	cmd.Flags().StringVar(&punchListen, "punch", "", "listen on this UDP address and accept a punched direct path")
 	cmd.Flags().StringVar(&punchPeer, "peer-addr", "", "with --punch, also probe this address (both sides must send)")
+	cmd.Flags().BoolVar(&noUpgrade, "no-upgrade", false, "stay on the relay instead of trying a direct path")
 	return cmd
 }
 

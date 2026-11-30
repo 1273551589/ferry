@@ -170,7 +170,17 @@ func QuicOver(ctx context.Context, conn *net.UDPConn, remote *net.UDPAddr, peer 
 		return Session{}, err
 	}
 	sess.Path = proto.PathWAN
-	sess.Close = func() error { return qc.CloseWithError(0, "") }
+	// Close must release the Transport, not just the connection.
+	//
+	// The Transport owns a read loop on the socket. Closing only the QUIC
+	// connection leaves that loop running and the socket held; after a few
+	// upgrades in one process the leftovers interfere with new ones, which showed
+	// up as the third upgrade in a row timing out after a minute.
+	sess.Close = func() error {
+		err := qc.CloseWithError(0, "")
+		_ = tr.Close()
+		return err
+	}
 	if cfg.OnHandshake != nil {
 		cfg.OnHandshake(sess.Peer)
 	}
@@ -191,11 +201,11 @@ func QuicOverAccept(ctx context.Context, conn *net.UDPConn, cfg Config) (Session
 	if err != nil {
 		return Session{}, errs.ErrDiskIO.Wrap(err)
 	}
-	return acceptOnListener(ctx, ln, cfg)
+	return acceptOnListener(ctx, ln, tr, cfg)
 }
 
 // acceptOnListener completes one Ferry session on an established QUIC listener.
-func acceptOnListener(ctx context.Context, ln *quic.Listener, cfg Config) (Session, error) {
+func acceptOnListener(ctx context.Context, ln *quic.Listener, tr *quic.Transport, cfg Config) (Session, error) {
 	defer ln.Close()
 	qc, err := ln.Accept(ctx)
 	if err != nil {
@@ -220,7 +230,11 @@ func acceptOnListener(ctx context.Context, ln *quic.Listener, cfg Config) (Sessi
 		return Session{}, err
 	}
 	sess.Path = proto.PathWAN
-	sess.Close = func() error { return qc.CloseWithError(0, "") }
+	sess.Close = func() error {
+		err := qc.CloseWithError(0, "")
+		_ = tr.Close()
+		return err
+	}
 	if cfg.OnHandshake != nil {
 		cfg.OnHandshake(sess.Peer)
 	}
@@ -246,7 +260,7 @@ func QuicOverAcceptStarted(ctx context.Context, conn *net.UDPConn, cfg Config, s
 		return Session{}, errs.ErrDiskIO.Wrap(err)
 	}
 	close(started)
-	return acceptOnListener(ctx, ln, cfg)
+	return acceptOnListener(ctx, ln, tr, cfg)
 }
 
 // DrainSocket discards datagrams already buffered on a socket.
